@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eigen Tech | Experiments</title>
+<!-- paste your favicon <link> line here -->
+<style>
+:root{--bg:#f5f7fa;--card:#fff;--line:#e5e9f0;--text:#1e293b;--muted:#64748b;--accent:#4f46e5}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:14px}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 28px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+header h1{font-size:18px;margin:0}.sp{flex:1}
+a{color:var(--accent);font-weight:600;text-decoration:none}
+main{padding:22px 28px;max-width:960px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin-bottom:16px}
+.card h2{font-size:15px;margin:0 0 6px}
+label{display:block;margin:12px 0 4px;font-weight:600}
+select,button{font:inherit;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:#fff}
+button.go{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:600;margin-top:16px}
+button:disabled{opacity:.5}
+.muted{color:var(--muted)}
+.tests label{font-weight:400;margin:4px 0}
+.pill{padding:3px 11px;border-radius:999px;background:#e2e8f0;font-size:12px;font-weight:600}
+.pill.run{background:#fef3c7;color:#92400e}.pill.ok{background:#ccfbf1;color:#0f766e}.pill.bad{background:#ffe4e6;color:#be123c}
+pre{background:#f1f5f9;color:#334155;padding:12px;border-radius:8px;max-height:360px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:10px 0 0}
+</style></head>
+<body>
+<header><h1>Experiments</h1><div class="sp"></div><a href="/">Live monitor</a><a href="/results">Results</a><a href="/database">Database</a></header>
+<main>
+  <section class="card">
+    <h2>Train and test</h2>
+    <p class="muted">Trains Random Forest, XGBoost and an autoencoder on the chosen file with one attack class left out, then tests on the held-out split, the left-out class and each IDS2018 file. A run takes several minutes and uses a lot of memory, so don't run it during the live stream.</p>
+    <label>Training dataset (IDS2025 format)</label><select id="train"></select>
+    <label>Leave this attack class out of training</label><select id="excl"></select>
+    <label>Test on (IDS2018 files)</label><div class="tests" id="tests"></div>
+    <button class="go" id="go" onclick="start()">Run experiment</button>
+  </section>
+  <section class="card">
+    <h2>Run status <span class="pill" id="pill">Idle</span> <a id="open" href="#" style="display:none;margin-left:10px">Open results &rarr;</a></h2>
+    <div id="err" style="color:#be123c"></div>
+    <pre id="log">Nothing running.</pre>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let timer = null;
+async function init() {
+  const d = await (await fetch('/api/exp/datasets')).json();
+  $('train').innerHTML = d.train.map(x => '<option>' + esc(x) + '</option>').join('') || '<option value="">(put a file in training\\datasets)</option>';
+  $('excl').innerHTML = d.exclude.map(x => '<option>' + esc(x) + '</option>').join('');
+  $('tests').innerHTML = d.test.map(x => '<label><input type="checkbox" value="' + esc(x) + '" checked> ' + esc(x) + '</label>').join('') || '<span class="muted">(no files in training\\ids2018)</span>';
+  poll();
+}
+async function start() {
+  const tests = [...document.querySelectorAll('#tests input:checked')].map(i => i.value);
+  const r = await fetch('/api/exp/start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ train: $('train').value, exclude: $('excl').value, tests }) });
+  if (!r.ok) { const e = await r.json(); alert(e.detail || 'Could not start'); return; }
+  poll();
+}
+async function poll() {
+  const s = await (await fetch('/api/exp/status')).json(), p = $('pill');
+  if (s.running) { p.textContent = 'Running...'; p.className = 'pill run'; }
+  else if (s.error) { p.textContent = 'Failed'; p.className = 'pill bad'; }
+  else if (s.done) { p.textContent = 'Finished'; p.className = 'pill ok'; }
+  else { p.textContent = 'Idle'; p.className = 'pill'; }
+  $('go').disabled = s.running;
+  if (s.log) { $('log').textContent = s.log; $('log').scrollTop = 1e9; }
+  $('err').textContent = s.error || '';
+  $('open').style.display = (s.done && !s.error) ? 'inline' : 'none';
+  $('open').href = '/results?run=' + encodeURIComponent(s.run_id);
+  clearTimeout(timer);
+  if (s.running) timer = setTimeout(poll, 2000);
+}
+init();
+</script>
+</body></html>

@@ -1,0 +1,69 @@
+{
+  "run_id": "baseline_ids2025_noDoS",
+  "title": "Baseline: train on IDS2025 without DoS/DDoS, test on IDS2018",
+  "created": "2026-11-25",
+  "source": "Terminal run (train_nodos.py and sweep_threshold.py); numbers copied from the printed output",
+  "config": {
+    "train": "IDS2025",
+    "excluded": ["DoS/DDoS"],
+    "models": ["Random Forest", "XGBoost", "Autoencoder"],
+    "test": ["IDS2025 held-out split", "IDS2025 DoS/DDoS (never seen)", "IDS2018: Thursday-15-02, Friday-02-03, Thursday-22-02"]
+  },
+  "model_card": {"n_test": 5399, "thresholds": {"p95": 0.0417, "p99": 0.1887}},
+  "in_dataset": {
+    "accuracy": 0.990, "attack_precision": 0.973, "attack_recall": 0.996,
+    "normal_recall": 0.988, "false_alarm_pct": 1.2,
+    "by_class": [
+      {"label": "Botnet", "n": 206, "known": 203, "unseen": 0, "benign": 3, "flagged_pct": 98.5},
+      {"label": "Brute Force", "n": 1034, "known": 1034, "unseen": 0, "benign": 0, "flagged_pct": 100.0},
+      {"label": "Infiltration", "n": 4, "known": 4, "unseen": 0, "benign": 0, "flagged_pct": 100.0},
+      {"label": "Normal", "n": 3764, "known": 17, "unseen": 29, "benign": 3718, "flagged_pct": 1.2},
+      {"label": "PortScan", "n": 86, "known": 84, "unseen": 0, "benign": 2, "flagged_pct": 97.7},
+      {"label": "Web Attack", "n": 305, "known": 303, "unseen": 0, "benign": 2, "flagged_pct": 99.3}
+    ]
+  },
+  "unseen_in_dataset": {"label": "DoS/DDoS", "n": 26066, "rf_pct": 1.2, "xgb_pct": 3.5, "ae_pct": 20.1, "hybrid_pct": 23.1, "auroc": 0.857},
+  "cross": [
+    {"file": "Thursday-15-02-2018", "auroc": 0.616, "by_class": [
+      {"label": "DoS/DDoS", "n": 30000, "known": 597, "unseen": 6841, "benign": 22562, "flagged_pct": 24.8},
+      {"label": "Normal", "n": 30000, "known": 9, "unseen": 2729, "benign": 27262, "flagged_pct": 9.1}]},
+    {"file": "Friday-02-03-2018", "auroc": 0.394, "by_class": [
+      {"label": "Botnet", "n": 30000, "known": 0, "unseen": 15125, "benign": 14875, "flagged_pct": 50.4},
+      {"label": "Normal", "n": 30000, "known": 12, "unseen": 7400, "benign": 22588, "flagged_pct": 24.7}]},
+    {"file": "Thursday-22-02-2018", "auroc": 0.552, "by_class": [
+      {"label": "Normal", "n": 30000, "known": 29, "unseen": 6358, "benign": 23613, "flagged_pct": 21.3},
+      {"label": "Web Attack", "n": 362, "known": 98, "unseen": 109, "benign": 155, "flagged_pct": 57.2}]}
+  ],
+  "sweep": {
+    "percentiles": [90, 95, 99, 99.9],
+    "rows": [
+      {"file": "Friday-02-03-2018", "label": "Botnet", "flagged": [50.4, 50.4, 50.4, 0.3]},
+      {"file": "Friday-02-03-2018", "label": "Normal", "flagged": [33.2, 30.3, 24.7, 17.4]},
+      {"file": "Thursday-15-02-2018", "label": "DoS/DDoS", "flagged": [33.3, 32.4, 24.8, 4.1]},
+      {"file": "Thursday-15-02-2018", "label": "Normal", "flagged": [20.7, 16.0, 9.1, 4.8]},
+      {"file": "Thursday-22-02-2018", "label": "Normal", "flagged": [30.3, 27.4, 21.3, 11.7]},
+      {"file": "Thursday-22-02-2018", "label": "Web Attack", "flagged": [57.2, 57.2, 57.2, 29.0]}
+    ]
+  },
+  "recalibration": {
+    "n_calibration": 2000,
+    "rows": [
+      {"file": "Friday-02-03-2018", "label": "Botnet", "original": 50.4, "new_threshold": 0.1, "new_scaler": 0.0},
+      {"file": "Friday-02-03-2018", "label": "Normal", "original": 24.7, "new_threshold": 0.6, "new_scaler": 1.4},
+      {"file": "Thursday-15-02-2018", "label": "DoS/DDoS", "original": 24.8, "new_threshold": 4.0, "new_scaler": 17.8},
+      {"file": "Thursday-15-02-2018", "label": "Normal", "original": 9.2, "new_threshold": 0.9, "new_scaler": 1.4},
+      {"file": "Thursday-22-02-2018", "label": "Normal", "original": 21.4, "new_threshold": 1.9, "new_scaler": 1.0},
+      {"file": "Thursday-22-02-2018", "label": "Web Attack", "original": 57.2, "new_threshold": 28.7, "new_scaler": 30.1}
+    ],
+    "auroc": {
+      "original": {"Friday-02-03-2018": 0.394, "Thursday-15-02-2018": 0.616, "Thursday-22-02-2018": 0.552},
+      "new_scaler": {"Friday-02-03-2018": 0.611, "Thursday-15-02-2018": 0.695, "Thursday-22-02-2018": 0.721}
+    }
+  },
+  "takeaways": [
+    "Known attacks inside IDS2025 are detected almost perfectly (99.0% accuracy, 1.2% false alarms), but the split is random and IDS2025 is an easy dataset, so this is an upper bound.",
+    "DoS/DDoS, never seen in training, is flagged by only 1.2% (Random Forest), 3.5% (XGBoost) and 20.1% (autoencoder) of its flows.",
+    "On IDS2018 the autoencoder alarms are mostly dataset shift, not attack detection: AUROC is 0.39 to 0.62, close to a coin flip.",
+    "Recalibrating on trusted normal traffic cuts false alarms from 9-25% to about 1-2%, but also removes most attack detection. New attacks after a shift need labelled, gated model adaptation."
+  ]
+}

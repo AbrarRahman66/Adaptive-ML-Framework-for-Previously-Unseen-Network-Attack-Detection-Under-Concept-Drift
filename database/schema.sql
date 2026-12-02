@@ -1,0 +1,7 @@
+CREATE DATABASE IF NOT EXISTS nids; USE nids;
+CREATE TABLE datasets (dataset_id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50), version VARCHAR(20), source_url VARCHAR(255));
+CREATE TABLE flows (flow_id BIGINT AUTO_INCREMENT PRIMARY KEY, dataset_id INT, ts DATETIME, features JSON, label VARCHAR(40), is_attack BOOL, split ENUM('train','test','unseen'), FOREIGN KEY (dataset_id) REFERENCES datasets(dataset_id), INDEX(ts), INDEX(label));
+CREATE TABLE experiments (exp_id INT AUTO_INCREMENT PRIMARY KEY, model VARCHAR(50), params JSON, held_out_attack VARCHAR(40), created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE predictions (pred_id BIGINT AUTO_INCREMENT PRIMARY KEY, exp_id INT, flow_id BIGINT, predicted_label VARCHAR(40), confidence FLOAT, FOREIGN KEY (exp_id) REFERENCES experiments(exp_id), FOREIGN KEY (flow_id) REFERENCES flows(flow_id));
+CREATE TABLE drift_events (event_id INT AUTO_INCREMENT PRIMARY KEY, exp_id INT, detected_at DATETIME, detector VARCHAR(30), score FLOAT, FOREIGN KEY (exp_id) REFERENCES experiments(exp_id));
+CREATE TABLE alerts (alert_id BIGINT AUTO_INCREMENT PRIMARY KEY, pred_id BIGINT, severity ENUM('low','medium','high'), status ENUM('new','ack','closed') DEFAULT 'new', FOREIGN KEY (pred_id) REFERENCES predictions(pred_id));

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eigen Tech | Database</title>
+<style>
+:root{--bg:#f5f7fa;--card:#fff;--line:#e5e9f0;--text:#1e293b;--muted:#64748b;--accent:#4f46e5}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:14px}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 28px;display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+header h1{font-size:18px;margin:0}
+header small{color:var(--muted);display:block;font-weight:400;margin-top:2px}
+.spacer{flex:1}
+.navlink{color:var(--accent);font-weight:600;text-decoration:none}
+.pill{padding:4px 12px;border-radius:999px;font-size:12px;font-weight:600;background:#e0e7ff;color:#3730a3}
+main{padding:22px 28px;max-width:1400px;margin:0 auto}
+#banner{display:none;background:#fef3c7;color:#92400e;border:1px solid #fde68a;border-radius:8px;padding:9px 14px;margin-bottom:16px}
+.note{color:var(--muted);margin:0 0 16px}
+.tables{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px;margin-bottom:20px}
+.tcard{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;cursor:pointer}
+.tcard:hover{border-color:#c7d2fe}
+.tcard.sel{border-color:var(--accent);box-shadow:0 0 0 2px #e0e7ff}
+.tname{font-weight:700;font-size:15px}
+.tcount{font-size:24px;font-weight:700;margin:4px 0 8px}
+.tcount span{font-size:12px;font-weight:400;color:var(--muted)}
+.cols{font-size:12px;border-top:1px solid var(--line);padding-top:8px;max-height:150px;overflow:auto}
+.cols div{padding:1px 0}
+.cols span{color:var(--muted)}
+.links{margin-top:8px;font-size:12px;color:var(--accent)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.card h2{font-size:14px;margin:0 0 10px}
+.card h2 small{font-weight:400;color:var(--muted);margin-left:6px}
+.bar{display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+button{font:inherit;border:1px solid var(--line);background:#fff;color:var(--text);padding:6px 14px;border-radius:8px;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:6px 8px;border-bottom:1px solid #f1f4f8;white-space:nowrap;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.nul{color:#b6bfcc}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>Database Explorer<small>MySQL database &quot;nids&quot; &middot; read-only view</small></h1></div>
+  <div class="spacer"></div>
+  <a href="/" class="navlink">&larr; Dashboard</a><a href="/results" class="navlink">Results</a>
+  <span class="pill">Read-only</span>
+</header>
+<main>
+  <div id="banner"></div>
+  <p class="note">Live view of the project database. Click a table to see its newest rows. This page can only read; no queries can be typed or run here.</p>
+  <section class="tables" id="tables"></section>
+  <section class="card">
+    <h2><span id="vname">predictions</span> <small id="vinfo"></small></h2>
+    <div class="bar">
+      <button id="prev" onclick="page(-1)">Previous</button>
+      <button id="next" onclick="page(1)">Next</button>
+      <span style="color:var(--muted)">Refreshes every 3 seconds while on the first page</span>
+    </div>
+    <div class="scroll"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const LIMIT = 25;
+let current = 'predictions', offset = 0, lastCount = 0;
+
+function showBanner(m) { const b = $('banner'); b.style.display = m ? 'block' : 'none'; b.textContent = m || ''; }
+
+async function loadOverview() {
+  const r = await fetch('/api/db/overview');
+  if (!r.ok) throw new Error('overview HTTP ' + r.status);
+  const d = await r.json();
+  $('tables').innerHTML = d.map(t =>
+    '<div class="tcard' + (t.table === current ? ' sel' : '') + '" onclick="pick(\'' + t.table + '\')">' +
+    '<div class="tname">' + esc(t.table) + '</div>' +
+    '<div class="tcount">' + Number(t.rows).toLocaleString() + ' <span>rows</span></div>' +
+    '<div class="cols">' + t.columns.map(c => '<div><b>' + esc(c.name) + (c.name === t.pk ? ' (key)' : '') + '</b> <span>' + esc(c.type) + '</span></div>').join('') + '</div>' +
+    (t.links ? '<div class="links">links: ' + esc(t.links) + '</div>' : '') + '</div>').join('');
+}
+
+async function loadRows() {
+  const r = await fetch('/api/db/table/' + current + '?limit=' + LIMIT + '&offset=' + offset);
+  if (!r.ok) throw new Error('table HTTP ' + r.status);
+  const d = await r.json();
+  $('vname').textContent = d.table;
+  $('vinfo').textContent = d.rows.length ? 'rows ' + (offset + 1) + ' to ' + (offset + d.rows.length) + ', newest first' : 'no rows';
+  $('thead').innerHTML = '<tr>' + d.columns.map(c => '<th>' + esc(c) + '</th>').join('') + '</tr>';
+  $('tbody').innerHTML = d.rows.map(row => '<tr>' + row.map(v => v === null ? '<td class="nul">NULL</td>' : '<td>' + esc(v) + '</td>').join('') + '</tr>').join('');
+  lastCount = d.rows.length;
+  $('prev').disabled = offset === 0;
+  $('next').disabled = lastCount < LIMIT;
+}
+
+async function refreshAll() {
+  try { showBanner(''); await loadOverview(); await loadRows(); }
+  catch (e) { showBanner('Could not load data: ' + e.message); }
+}
+function pick(t) { current = t; offset = 0; refreshAll(); }
+function page(dir) { offset = Math.max(0, offset + dir * LIMIT); refreshAll(); }
+
+refreshAll();
+setInterval(() => { if (offset === 0) refreshAll(); }, 3000);
+</script>
+</body>
+</html>

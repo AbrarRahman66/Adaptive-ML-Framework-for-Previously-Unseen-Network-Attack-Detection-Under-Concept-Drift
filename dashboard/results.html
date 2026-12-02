@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eigen Tech | Results</title>
+<!-- paste your favicon <link> line here, same as the other pages -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+:root{--bg:#f5f7fa;--card:#fff;--line:#e5e9f0;--text:#1e293b;--muted:#64748b;--accent:#4f46e5}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:14px}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 28px;display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+header h1{font-size:18px;margin:0}
+header small{color:var(--muted);display:block;font-weight:400;margin-top:2px}
+.spacer{flex:1}
+.navlink{color:var(--accent);font-weight:600;text-decoration:none}
+select{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;max-width:340px}
+main{padding:22px 28px;max-width:1300px;margin:0 auto}
+#banner{display:none;background:#fef3c7;color:#92400e;border:1px solid #fde68a;border-radius:8px;padding:9px 14px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin-bottom:16px}
+.card h2{font-size:15px;margin:0 0 4px}
+.card h3{font-size:13px;margin:16px 0 6px}
+.sub{color:var(--muted);margin:0 0 12px}
+.muted{color:var(--muted)}
+.chip{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:999px;padding:3px 11px;margin:3px 6px 3px 0;font-size:12px}
+.chip.warn{background:#fef3c7;color:#92400e}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin-bottom:16px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 18px}
+.kpi span{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.kpi b{display:block;font-size:26px;margin-top:4px}
+.chart{height:280px;position:relative}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:7px 8px;border-bottom:1px solid #f1f4f8;white-space:nowrap}
+tr:last-child td{border-bottom:none}
+.barwrap{display:flex;align-items:center;gap:8px;min-width:150px}
+.barwrap .bar{height:8px;border-radius:4px;background:#4f46e5}
+.take{background:#f8fafc;border-left:4px solid var(--accent)}
+.take ul{margin:8px 0 0;padding-left:20px}
+.take li{margin-bottom:6px;line-height:1.5}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:900px){.two{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>Results &amp; Analytics<small>Eigen Tech &middot; what the models can and cannot do</small></h1></div>
+  <div class="spacer"></div>
+  <label class="muted">Run <select id="runsel"></select></label>
+  <a href="/" class="navlink">Live monitor</a>
+  <a href="/database" class="navlink">Database</a>
+</header>
+<main>
+  <div id="banner"></div>
+  <section class="card">
+    <h2 id="title">Loading...</h2>
+    <p class="sub" id="meta"></p>
+    <div id="chips"></div>
+  </section>
+  <section class="kpis" id="kpis"></section>
+  <section class="card take" id="c-take"><h2>What this means</h2><ul id="take"></ul></section>
+
+  <section class="card" id="c-known">
+    <h2>1. Known attacks, same dataset</h2>
+    <p class="sub">Held-out IDS2025 flows the models never trained on. For the Normal row, &quot;flagged&quot; means false alarms.</p>
+    <div class="scroll" id="known-table"></div>
+  </section>
+
+  <section class="card" id="c-unseen">
+    <h2 id="unseen-title">2. Attack never seen in training</h2>
+    <p class="sub" id="unseen-sub"></p>
+    <div class="chart"><canvas id="unseenChart"></canvas></div>
+  </section>
+
+  <section class="card" id="c-cross">
+    <h2>3. A different dataset (IDS2018)</h2>
+    <p class="sub">Share of flows flagged at the original alarm threshold. Amber bars are normal traffic, so they are false alarms. AUROC: 1.0 is perfect separation, 0.5 is a coin flip.</p>
+    <div class="chart"><canvas id="crossChart"></canvas></div>
+    <div id="cross-tables"></div>
+  </section>
+
+  <section class="two">
+    <section class="card" id="c-sweep">
+      <h2>4. Alarm threshold sweep</h2>
+      <p class="sub">Autoencoder alarm level set from the Nth percentile of normal IDS2025 errors. Dashed lines are normal traffic.</p>
+      <div class="chart"><canvas id="sweepChart"></canvas></div>
+    </section>
+    <section class="card" id="c-recal">
+      <h2 id="recal-title">5. Recalibrating on trusted normal traffic</h2>
+      <p class="sub" id="recal-sub"></p>
+      <div class="chart"><canvas id="recalChart"></canvas></div>
+    </section>
+  </section>
+  <section class="card" id="c-auroc">
+    <h2>AUROC of the autoencoder, before and after refitting the scaler</h2>
+    <div class="scroll" id="auroc-table"></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const f1 = v => (v == null ? '-' : Number(v).toFixed(1));
+const f3 = v => (v == null ? '-' : Number(v).toFixed(3));
+const short = f => String(f).replace('-2018', '');
+const PAL = ['#4f46e5', '#e11d48', '#0d9488', '#d97706', '#7c3aed', '#0891b2'];
+const charts = {};
+function mk(id, cfg) { if (charts[id]) charts[id].destroy(); charts[id] = new Chart($(id), cfg); }
+function show(id, on) { $(id).style.display = on ? '' : 'none'; }
+function banner(m) { const b = $('banner'); b.style.display = m ? 'block' : 'none'; b.textContent = m || ''; }
+function kpi(label, value, color) { return '<div class="kpi"><span>' + esc(label) + '</span><b' + (color ? ' style="color:' + color + '"' : '') + '>' + esc(value) + '</b></div>'; }
+function barCell(v) { return '<div class="barwrap"><div class="bar" style="width:' + Math.max(0, Math.min(100, v || 0)) + '%"></div><span>' + f1(v) + '%</span></div>'; }
+function classTable(rows) {
+  return '<table><thead><tr><th>Class</th><th>Flows</th><th>Known attack</th><th>Unseen anomaly</th><th>Benign</th><th>Flagged</th></tr></thead><tbody>' +
+    rows.map(r => '<tr><td>' + esc(r.label) + '</td><td>' + Number(r.n).toLocaleString() + '</td><td>' + Number(r.known).toLocaleString() +
+      '</td><td>' + Number(r.unseen).toLocaleString() + '</td><td>' + Number(r.benign).toLocaleString() + '</td><td>' + barCell(r.flagged_pct) + '</td></tr>').join('') +
+    '</tbody></table>';
+}
+
+function render(r) {
+  banner('');
+  $('title').textContent = r.title || r.run_id;
+  $('meta').textContent = (r.source || '') + (r.created ? '  |  ' + r.created : '');
+  const c = r.config || {};
+  const chips = [];
+  if (c.train) chips.push(['Trained on', c.train]);
+  if (c.excluded && c.excluded.length) chips.push(['Left out', c.excluded.join(', ')]);
+  if (c.models && c.models.length) chips.push(['Models', c.models.join(' + ')]);
+  if (c.test && c.test.length) chips.push(['Tested on', c.test.join(' | ')]);
+  $('chips').innerHTML = chips.map(x => '<span class="chip"><b>' + esc(x[0]) + ':</b> ' + esc(x[1]) + '</span>').join('');
+
+  const d = r.in_dataset, mc = r.model_card || {}, u = r.unseen_in_dataset;
+  const k = [];
+  if (d) {
+    k.push(kpi('Accuracy, known attacks', (d.accuracy * 100).toFixed(1) + '%', '#0d9488'));
+    k.push(kpi('Attack recall', (d.attack_recall * 100).toFixed(1) + '%'));
+    k.push(kpi('False-alarm rate', f1(d.false_alarm_pct) + '%', '#d97706'));
+  }
+  if (u) k.push(kpi('Unseen ' + u.label + ' flagged', f1(u.hybrid_pct) + '%', '#e11d48'));
+  if (mc.n_test) k.push(kpi('Held-out test flows', Number(mc.n_test).toLocaleString()));
+  if (mc.thresholds && mc.thresholds.p99 != null) k.push(kpi('Autoencoder threshold (p99)', f3(mc.thresholds.p99)));
+  $('kpis').innerHTML = k.join('');
+
+  const tk = r.takeaways || [];
+  show('c-take', tk.length > 0);
+  $('take').innerHTML = tk.map(t => '<li>' + esc(t) + '</li>').join('');
+
+  show('c-known', !!(d && d.by_class));
+  if (d && d.by_class) $('known-table').innerHTML = classTable(d.by_class);
+
+  show('c-unseen', !!u);
+  if (u) {
+    $('unseen-title').textContent = '2. ' + u.label + ' was never seen in training';
+    $('unseen-sub').textContent = Number(u.n).toLocaleString() + ' flows left out of training. Share flagged by each detector' +
+      (u.auroc != null ? '. Autoencoder AUROC: ' + f3(u.auroc) : '') + '.';
+    mk('unseenChart', { type: 'bar',
+      data: { labels: ['Random Forest', 'XGBoost', 'Autoencoder', 'Hybrid'],
+        datasets: [{ data: [u.rf_pct, u.xgb_pct, u.ae_pct, u.hybrid_pct], backgroundColor: ['#94a3b8', '#94a3b8', '#7c3aed', '#4f46e5'], borderRadius: 6 }] },
+      options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } },
+        scales: { y: { beginAtZero: true, suggestedMax: 100, title: { display: true, text: '% of flows flagged' } } } } });
+  }
+
+  const cr = r.cross || [];
+  show('c-cross', cr.length > 0);
+  if (cr.length) {
+    const rows = [];
+    cr.forEach(f => f.by_class.forEach(b => rows.push({ name: short(f.file) + ' | ' + b.label, v: b.flagged_pct, normal: b.label === 'Normal' })));
+    mk('crossChart', { type: 'bar',
+      data: { labels: rows.map(x => x.name), datasets: [{ data: rows.map(x => x.v), backgroundColor: rows.map(x => x.normal ? '#f59e0b' : '#4f46e5'), borderRadius: 6 }] },
+      options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } },
+        scales: { y: { beginAtZero: true, suggestedMax: 100, title: { display: true, text: '% of flows flagged' } } } } });
+    $('cross-tables').innerHTML = cr.map(f => '<h3>' + esc(f.file) + (f.auroc != null ? ' <span class="chip">autoencoder AUROC ' + f3(f.auroc) + '</span>' : '') + '</h3><div class="scroll">' + classTable(f.by_class) + '</div>').join('');
+  }
+
+  const sw = r.sweep;
+  show('c-sweep', !!(sw && sw.rows && sw.rows.length));
+  if (sw && sw.rows && sw.rows.length) {
+    mk('sweepChart', { type: 'line',
+      data: { labels: sw.percentiles.map(p => 'p' + p),
+        datasets: sw.rows.map((row, i) => ({ label: short(row.file) + ' | ' + row.label, data: row.flagged, borderColor: PAL[i % PAL.length],
+          backgroundColor: PAL[i % PAL.length], borderDash: row.label === 'Normal' ? [6, 4] : [], tension: .25, pointRadius: 3, borderWidth: 2 })) },
+      options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } } },
+        scales: { y: { beginAtZero: true, suggestedMax: 100, title: { display: true, text: '% flagged' } } } } });
+  }
+
+  const rc = r.recalibration;
+  show('c-recal', !!(rc && rc.rows && rc.rows.length));
+  show('c-auroc', !!(rc && rc.auroc));
+  if (rc && rc.rows && rc.rows.length) {
+    $('recal-sub').textContent = 'Alarm level (and scaler) refit on ' + Number(rc.n_calibration).toLocaleString() + ' normal flows from the new network. No attack labels, no retraining.';
+    mk('recalChart', { type: 'bar',
+      data: { labels: rc.rows.map(x => short(x.file) + ' | ' + x.label),
+        datasets: [
+          { label: 'Original', data: rc.rows.map(x => x.original), backgroundColor: '#94a3b8', borderRadius: 4 },
+          { label: 'New threshold', data: rc.rows.map(x => x.new_threshold), backgroundColor: '#4f46e5', borderRadius: 4 },
+          { label: 'New scaler + threshold', data: rc.rows.map(x => x.new_scaler), backgroundColor: '#0d9488', borderRadius: 4 }] },
+      options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { position: 'bottom' } },
+        scales: { x: { ticks: { font: { size: 10 } } }, y: { beginAtZero: true, suggestedMax: 100, title: { display: true, text: '% flagged' } } } } });
+  }
+  if (rc && rc.auroc) {
+    const files = Object.keys(rc.auroc.original || {});
+    $('auroc-table').innerHTML = '<table><thead><tr><th>IDS2018 file</th><th>Original scaler</th><th>Refit scaler</th></tr></thead><tbody>' +
+      files.map(f => '<tr><td>' + esc(f) + '</td><td>' + f3(rc.auroc.original[f]) + '</td><td>' + f3((rc.auroc.new_scaler || {})[f]) + '</td></tr>').join('') + '</tbody></table>';
+  }
+}
+
+async function load(id) {
+  try {
+    const r = await fetch('/api/runs/' + encodeURIComponent(id));
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    render(await r.json());
+  } catch (e) { banner('Could not load run: ' + e.message); }
+}
+async function init() {
+  try {
+    const r = await fetch('/api/runs');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const runs = await r.json();
+    if (!runs.length) { banner('No runs found yet. Check that dashboard/runs/<name>/results.json exists.'); return; }
+    $('runsel').innerHTML = runs.map(x => '<option value="' + esc(x.run_id) + '">' + esc(x.title) + '</option>').join('');
+    const q = new URLSearchParams(location.search).get('run'); $('runsel').value = (q && runs.some(x => x.run_id === q)) ? q : runs[runs.length - 1].run_id;
+    $('runsel').onchange = () => load($('runsel').value);
+    load($('runsel').value);
+  } catch (e) { banner('Could not load runs: ' + e.message); }
+}
+init();
+</script>
+</body>
+</html>
