@@ -6,6 +6,7 @@ joblib==1.6.0
 xgboost==3.4.1
 tensorflow==2.21.0
 keras==3.13.2
+cicflowmeter==0.5.0
 # API / database (MariaDB via XAMPP) / drift. Not pinned yet: run `pip freeze` once everything works.
 fastapi
 uvicorn[standard]

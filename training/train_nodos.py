@@ -20,6 +20,7 @@ np.random.seed(SEED)
 ap = argparse.ArgumentParser()
 ap.add_argument("--ids2025", required=True)
 ap.add_argument("--ids2018", nargs="*", default=[])
+ap.add_argument("--ids2018-train", nargs="*", default=[])
 ap.add_argument("--out", default="models_noDoS")
 ap.add_argument("--exclude", default="DoS/DDoS")
 args = ap.parse_args()
@@ -102,9 +103,56 @@ df[FEATURES] = df[FEATURES].replace([np.inf, -np.inf], np.nan)
 print("IDS2025 rows:", len(df))
 print(df.Label.value_counts())
 
+# -------- 2018
+def load_2018(path, benign_frac=0.05, cap=30000):
+    parts, first = [], True
+    for ch in pd.read_csv(path, chunksize=200_000, low_memory=False, encoding_errors="replace"):
+        ch.columns = ch.columns.astype(str).str.strip()
+        ch = ch[ch["Label"].astype(str).str.strip() != "Label"]  # repeated header rows
+        ts = pd.to_datetime(ch["Timestamp"], dayfirst=True, errors="coerce") if "Timestamp" in ch.columns else pd.Series(pd.NaT, index=ch.index)
+        ch = ch.rename(columns=MAP2018)
+        if first:
+            miss = [c for c in FEATURES if c not in ch.columns]
+            print("  features missing in this file:", miss if miss else "none")
+            first = False
+        X = ch.reindex(columns=FEATURES).apply(pd.to_numeric, errors="coerce")
+        X["Label"] = ch["Label"].map(norm2018).values
+        X["Timestamp"] = ts.values
+        keep = (X["Label"] != "Normal").values | (np.random.rand(len(X)) < benign_frac)
+        parts.append(X[keep])
+    out = pd.concat(parts, ignore_index=True)
+    return pd.concat([g.sample(min(len(g), cap), random_state=SEED) for _, g in out.groupby("Label")], ignore_index=True)
+
+cse_train_parts = []
+
+for path in args.ids2018_train:
+    part = load_2018(path, benign_frac=1.0, cap=100_000)
+    part["Source_Dataset"] = "CSE-CIC-IDS2018"
+    cse_train_parts.append(part)
+
+df["Source_Dataset"] = "IDS2025"
+
+if cse_train_parts:
+    cse_train = pd.concat(cse_train_parts, ignore_index=True)
+    df = pd.concat([df, cse_train], ignore_index=True, sort=False)
+
+# Keep the same common feature list for every source.
+for feature in FEATURES:
+    if feature not in df.columns:
+        df[feature] = np.nan
+
+df[FEATURES] = df[FEATURES].apply(pd.to_numeric, errors="coerce")
+df[FEATURES] = df[FEATURES].replace([np.inf, -np.inf], np.nan)
+
+# Keep DoS/DDoS out of fitting and retain it for unknown-attack evaluation.
+dos = df[df["Label"] == "DoS/DDoS"].copy()
+known = (
+    df[df["Label"] != "DoS/DDoS"]
+    .drop_duplicates(subset=FEATURES + ["Label"])
+    .copy()
+)
+
 # ---------- 2. leave out user selected attack, split ----------
-dos = df[df.Label == args.exclude].copy()
-known = df[df.Label != "DoS/DDoS"].drop_duplicates(subset=FEATURES + ["Label"]).copy()
 print("\nHeld out", args.exclude + ":", len(dos), "| training pool (no DoS, no duplicates):", len(known))
 train, rest = train_test_split(known, test_size=0.30, stratify=known.Label, random_state=SEED)
 val, test = train_test_split(rest, test_size=0.50, stratify=rest.Label, random_state=SEED)
@@ -194,26 +242,6 @@ print("RF flags {:.1f}% | XGBoost flags {:.1f}% | autoencoder flags {:.1f}% | hy
     (prf >= .5).mean() * 100, (pxg >= .5).mean() * 100, (ed > THR99).mean() * 100, (vd != "benign").mean() * 100))
 
 # ---------- 6. cross-dataset: IDS2018 ----------
-def load_2018(path, benign_frac=0.05, cap=30000):
-    parts, first = [], True
-    for ch in pd.read_csv(path, chunksize=200_000, low_memory=False, encoding_errors="replace"):
-        ch.columns = ch.columns.astype(str).str.strip()
-        ch = ch[ch["Label"].astype(str).str.strip() != "Label"]  # repeated header rows
-        ts = pd.to_datetime(ch["Timestamp"], dayfirst=True, errors="coerce") if "Timestamp" in ch.columns else pd.Series(pd.NaT, index=ch.index)
-        ch = ch.rename(columns=MAP2018)
-        if first:
-            miss = [c for c in FEATURES if c not in ch.columns]
-            print("  features missing in this file:", miss if miss else "none")
-            first = False
-        X = ch.reindex(columns=FEATURES).apply(pd.to_numeric, errors="coerce")
-        X["Label"] = ch["Label"].map(norm2018).values
-        X["Timestamp"] = ts.values
-        keep = (X["Label"] != "Normal").values | (np.random.rand(len(X)) < benign_frac)
-        parts.append(X[keep])
-    out = pd.concat(parts, ignore_index=True)
-    return pd.concat([g.sample(min(len(g), cap), random_state=SEED) for _, g in out.groupby("Label")], ignore_index=True)
-
-
 aligned = []
 for path in args.ids2018:
     name = os.path.basename(path)
@@ -233,11 +261,51 @@ joblib.dump(imp, os.path.join(args.out, "imputer.joblib"))
 joblib.dump(scaler, os.path.join(args.out, "scaler.joblib"))
 ae.save(os.path.join(args.out, "autoencoder.keras"))
 json.dump(FEATURES, open(os.path.join(args.out, "features.json"), "w"), indent=1)
-json.dump({"threshold_95": THR95, "threshold_99": THR99}, open(os.path.join(args.out, "thresholds.json"), "w"), indent=1)
-json.dump({"trained_on": "IDS2025", "excluded_classes": ["DoS/DDoS"], "seed": SEED, "n_features": len(FEATURES),
-           "n_train": len(train), "n_val": len(val), "n_test": len(test),
-           "versions": {"sklearn": sklearn.__version__, "xgboost": xgboost.__version__, "tensorflow": tf.__version__,
-                        "numpy": np.__version__, "pandas": pd.__version__}},
-          open(os.path.join(args.out, "metadata.json"), "w"), indent=1)
-dos[FEATURES + ["Label"]].to_csv(os.path.join(args.out, "held_out_dos.csv.gz"), index=False)
+json.dump(
+    {
+        "threshold_95": THR95,
+        "threshold_99": THR99,
+        "selected_threshold": "threshold_99",
+    },
+    open(os.path.join(args.out, "thresholds.json"), "w"),
+    indent=1,
+)
+json.dump(
+    {
+        "model_version": "v1",
+        "trained_on": "IDS2025",
+        "excluded_classes": ["DoS/DDoS"],
+        "seed": SEED,
+        "n_features": len(FEATURES),
+        "n_train": len(train),
+        "n_val": len(val),
+        "n_test": len(test),
+        "versions": {
+            "sklearn": sklearn.__version__,
+            "xgboost": xgboost.__version__,
+            "tensorflow": tf.__version__,
+            "numpy": np.__version__,
+            "pandas": pd.__version__,
+        },
+    },
+    open(os.path.join(args.out, "metadata.json"), "w"),
+    indent=1,
+)
+# Keep training data for replay during reviewed adaptation.
+train[FEATURES + ["Label"]].to_csv(
+    os.path.join(args.out, "replay_train.csv.gz"),
+    index=False,
+    compression="gzip",
+)
+# Keep validation data for the adaptation retention gate.
+val[FEATURES + ["Label"]].to_csv(
+    os.path.join(args.out, "old_validation.csv.gz"),
+    index=False,
+    compression="gzip",
+)
+dos[FEATURES + ["Label"]].to_csv(
+    os.path.join(args.out, "held_out_dos.csv.gz"),
+    index=False,
+    compression="gzip",
+)
 print("\nSaved everything to", args.out)

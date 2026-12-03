@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 import tensorflow as tf
+import threading
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -94,28 +95,54 @@ def ensure_experiment(engine) -> int:
 async def lifespan(app: FastAPI):
     p = lambda *a: os.path.join(MODEL_DIR, *a)
     S["rf"] = joblib.load(p("models", "random_forest.joblib"))
-    S["xgb"] = xgb.XGBClassifier(); S["xgb"].load_model(p("models", "xgboost.json"))
-    S["ae"] = tf.keras.models.load_model(p("models", "autoencoder.keras"))
-    S["imputer"] = joblib.load(p("preprocessing", "imputer.joblib"))
-    S["scaler"] = joblib.load(p("preprocessing", "scaler.joblib"))
-    S["features"] = json.load(open(p("configuration", "feature_names.json")))
+    S["xgb"] = xgb.XGBClassifier()
+    S["xgb"].load_model(p("models", "xgboost.json"))
+    S["ae"] = tf.keras.models.load_model(
+        p("models", "autoencoder.keras")
+    )
+    S["imputer"] = joblib.load(
+        p("preprocessing", "imputer.joblib")
+    )
+    S["scaler"] = joblib.load(
+        p("preprocessing", "scaler.joblib")
+    )
+    S["features"] = json.load(
+        open(p("configuration", "feature_names.json"), encoding="utf-8")
+    )
     S["feature_set"] = set(S["features"])
     S["alias"] = {f.replace(" ", "_"): f for f in S["features"]}
-    th = json.load(open(p("configuration", "thresholds.json")))
-    S["thresholds"] = {k: v for k, v in th.items() if k.startswith("threshold_")}
+
+    th = json.load(
+        open(p("configuration", "thresholds.json"), encoding="utf-8")
+    )
+    S["thresholds"] = {
+        k: v for k, v in th.items() if k.startswith("threshold_")
+    }
     S["threshold_name"] = th["selected_threshold"]
-    S["threshold"] = th[th["selected_threshold"]]
-    S["meta"] = json.load(open(p("configuration", "model_metadata.json")))
+    S["threshold"] = th[S["threshold_name"]]
+    S["meta"] = json.load(
+        open(p("configuration", "model_metadata.json"), encoding="utf-8")
+    )
     S["version"] = S["meta"]["model_version"]
 
     try:
-        from river.drift import ADWIN
-        S["adwin"] = ADWIN()
+        from river.drift import ADWIN, PageHinkley
+        S["drift_detectors"] = {
+            "ADWIN": ADWIN(delta=0.002),
+            "PageHinkley": PageHinkley(
+                min_instances=30,
+                delta=0.005,
+                threshold=5.0,
+                alpha=0.9999,
+                mode="up",
+            ),
+        }
     except Exception as e:
-        S["adwin"] = None
-        log.warning("river not available, drift detection disabled: %s", e)
+        S["drift_detectors"] = {}
+        log.warning("River drift detectors unavailable: %s", e)
+    S["drift_lock"] = threading.Lock()
     S["n_seen"] = 0
-    S["last_drift"] = None
+    S["last_drift"] = {}
 
     S["engine"], S["exp_id"] = None, None
     if DATABASE_URL:
@@ -207,21 +234,44 @@ def write_prediction(c, flow_id: int, r: dict) -> dict:
 
 
 def update_drift(err: float):
-    """Feed reconstruction error to ADWIN; record an event in drift_events when drift is detected."""
-    S["n_seen"] += 1
-    det = S.get("adwin")
-    if det is None:
-        return
-    det.update(err)
-    if det.drift_detected:
-        S["last_drift"] = {"n_samples_seen": S["n_seen"], "score": err}
-        if S["engine"] is not None:
-            try:
-                with S["engine"].begin() as c:
-                    c.execute(text("INSERT INTO drift_events (exp_id, detected_at, detector, score) "
-                                   "VALUES (:e, NOW(), 'ADWIN', :s)"), {"e": S["exp_id"], "s": err})
-            except Exception as e:
-                log.error("drift write failed: %s", e)
+    threshold = max(float(S["threshold"]), 1e-12)
+    score = float(err / (err + threshold))  # bounded between 0 and 1
+
+    alarms = []
+    with S["drift_lock"]:
+        S["n_seen"] += 1
+        sample_no = S["n_seen"]
+
+        for name, detector in S.get("drift_detectors", {}).items():
+            detector.update(score)
+            if detector.drift_detected:
+                event = {
+                    "detector": name,
+                    "n_samples_seen": sample_no,
+                    "score": score,
+                    "model_version": S["version"],
+                }
+                S["last_drift"][name] = event
+                alarms.append(event)
+
+    if alarms and S.get("engine") is not None:
+        try:
+            with S["engine"].begin() as c:
+                for event in alarms:
+                    c.execute(
+                        text(
+                            "INSERT INTO drift_events "
+                            "(exp_id, detected_at, detector, score) "
+                            "VALUES (:e, NOW(), :d, :s)"
+                        ),
+                        {
+                            "e": S["exp_id"],
+                            "d": event["detector"],
+                            "s": event["score"],
+                        },
+                    )
+        except Exception:
+            log.exception("Failed to write drift event")
 
 
 def process(flows: list[Flow], store: bool) -> list[dict]:
@@ -251,9 +301,15 @@ def process(flows: list[Flow], store: bool) -> list[dict]:
 # ------------------------------------------------------------------ endpoints
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_version": S.get("version"), "n_features": len(S.get("features", [])),
-            "threshold": S.get("threshold_name"), "database": S.get("engine") is not None,
-            "exp_id": S.get("exp_id"), "drift_detector": S.get("adwin") is not None}
+    return {
+        "status": "ok",
+        "model_version": S.get("version"),
+        "n_features": len(S.get("features", [])),
+        "threshold": S.get("threshold_name"),
+        "database": S.get("engine") is not None,
+        "exp_id": S.get("exp_id"),
+        "drift_detectors": list(S.get("drift_detectors", {}).keys()),
+    }
 
 
 @app.get("/features")
@@ -346,9 +402,9 @@ def alert_update(alert_id: int, status: str = Query(..., pattern="^(new|ack|clos
 
 @app.get("/drift/status")
 def drift_status():
-    out = {"detector": "ADWIN" if S.get("adwin") else None, "n_samples_seen": S.get("n_seen", 0),
-           "last_drift": S.get("last_drift"), "model_version": S.get("version")}
-    if S["engine"] is not None:
-        with S["engine"].connect() as c:
-            out["events_total"] = c.execute(text("SELECT count(*) FROM drift_events")).scalar()
-    return out
+    return {
+        "detectors": list(S.get("drift_detectors", {}).keys()),
+        "n_samples_seen": S.get("n_seen", 0),
+        "last_drift": S.get("last_drift", {}),
+        "model_version": S.get("version"),
+    }
