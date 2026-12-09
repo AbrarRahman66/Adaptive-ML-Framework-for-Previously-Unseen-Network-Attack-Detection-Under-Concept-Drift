@@ -8,23 +8,19 @@ import requests
 
 CSV_PATH = os.environ.get("FLOW_CSV", r"C:\nids\live\flows.csv")
 API = os.environ.get("NIDS_API", "http://127.0.0.1:8001")
-BATCH_SIZE = 25
-POLL_SECONDS = 0.5
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "25"))
+MAX_BATCH_WAIT = float(os.environ.get("MAX_BATCH_WAIT", "1.0"))
+POLL_SECONDS = 0.25
+START_AT_END = os.environ.get("FLOW_CSV_START_AT_END", "1") == "1"
 
-def norm_name(value):
-    return "".join(ch.lower() for ch in value if ch.isalnum())
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(PROJECT_ROOT, "backend"))
+from live_features import load_capture_mapping, map_capture_features
 
 api_features = requests.get(f"{API}/features", timeout=10).json()["feature_names"]
-api_feature_lookup = {norm_name(name): name for name in api_features}
-
-# Backend mapping file: model feature name -> CICFlowMeter column name.
-MAPPING_PATH = os.environ.get(
-    "FEATURE_MAP",
-    r"backend\IDS_Project\configuration\feature_mapping_ids2025_to_cse2018.json",
-)
-
-mapping = json.load(open(MAPPING_PATH, encoding="utf-8"))
+mapping = load_capture_mapping(os.path.join(PROJECT_ROOT, "backend", "IDS_Project"))
 buffer = []
+buffer_started = None
 
 
 def as_number(value):
@@ -45,7 +41,8 @@ def send(rows):
         timeout=30,
     )
     response.raise_for_status()
-    print(response.json())
+    body = response.json()
+    print(body, flush=True)
 
 
 while True:
@@ -65,14 +62,20 @@ while True:
                 time.sleep(POLL_SECONDS)
                 continue
 
-            # The file is positioned just after the header.
+            # Live mode starts at the current end; set FLOW_CSV_START_AT_END=0 for explicit replay.
+            if START_AT_END:
+                f.seek(0, os.SEEK_END)
             position = f.tell()
-            print("Reading existing and new rows in", CSV_PATH)
+            print("Watching new rows in" if START_AT_END else "Reading existing and new rows in", CSV_PATH)
 
             while True:
                 f.seek(position)
                 line = f.readline()
                 if not line:
+                    if buffer and buffer_started is not None and time.monotonic() - buffer_started >= MAX_BATCH_WAIT:
+                        send(buffer)
+                        buffer.clear()
+                        buffer_started = None
                     time.sleep(POLL_SECONDS)
                     continue
 
@@ -86,34 +89,24 @@ while True:
                 if len(values) != len(fieldnames):
                     continue
 
-                raw = {
-                    k.strip(): v
-                    for k, v in zip(fieldnames, values)
-                }
-                raw_lookup = {norm_name(k): k for k in raw}
-                features = {}
-
-                for model_name, capture_name in mapping.items():
-                    target_name = api_feature_lookup.get(norm_name(model_name))
-                    capture_key = norm_name(capture_name)
-
-                    # The mapping calls this CWE; Python CICFlowMeter writes cwr_flag_count.
-                    if capture_key == "cweflagcount":
-                        capture_key = "cwrflagcount"
-
-                    actual_capture_name = raw_lookup.get(capture_key)
-                    if target_name and actual_capture_name:
-                        features[target_name] = as_number(raw[actual_capture_name])
+                raw = {k.strip(): v for k, v in zip(fieldnames, values)}
+                features = map_capture_features(raw, api_features, mapping)
 
                 if features:
+                    if not buffer:
+                        buffer_started = time.monotonic()
                     buffer.append(features)
                     if len(buffer) % 5 == 0:
                         print(f"Buffered {len(buffer)}/{BATCH_SIZE} flows", flush=True)
 
-                if len(buffer) >= BATCH_SIZE:
+                if len(buffer) >= BATCH_SIZE or (
+                    buffer and buffer_started is not None
+                    and time.monotonic() - buffer_started >= MAX_BATCH_WAIT
+                ):
                     print(f"Sending batch of {len(buffer)} flows to the model...", flush=True)
                     send(buffer)
                     buffer.clear()
+                    buffer_started = None
 
     except KeyboardInterrupt:
         send(buffer)

@@ -273,7 +273,7 @@ json.dump(
 json.dump(
     {
         "model_version": "v1",
-        "trained_on": "IDS2025",
+        "trained_on": sorted(train["Source_Dataset"].dropna().astype(str).unique().tolist()),
         "excluded_classes": ["DoS/DDoS"],
         "seed": SEED,
         "n_features": len(FEATURES),
