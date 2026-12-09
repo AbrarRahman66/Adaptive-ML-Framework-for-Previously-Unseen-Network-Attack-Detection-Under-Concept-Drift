@@ -42,6 +42,7 @@ tr:last-child td{border-bottom:none}
 .take li{margin-bottom:6px;line-height:1.5}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 @media(max-width:900px){.two{grid-template-columns:1fr}}
+.chip.good{background:#ccfbf1;color:#0f766e}.chip.bad{background:#ffe4e6;color:#be123c}
 </style>
 </head>
 <body>
@@ -52,6 +53,15 @@ tr:last-child td{border-bottom:none}
   <a href="/" class="navlink">Live monitor</a>
   <a href="/database" class="navlink">Database</a>
 </header>
+  <section class="card" id="c-adapt">
+    <h2>6. Adapting after drift (gated update)</h2>
+    <p class="sub" id="adapt-sub"></p>
+    <div id="adapt-arms"></div>
+    <h3>How many reviewed flows does it take?</h3>
+    <p class="sub">Green points: the promotion gate accepted the update. Red points: the gate rejected it.</p>
+    <div class="chart"><canvas id="curveChart"></canvas></div>
+    <div class="scroll" id="curve-table" style="margin-top:10px"></div>
+  </section>
 <main>
   <div id="banner"></div>
   <section class="card">
@@ -206,11 +216,41 @@ function render(r) {
   }
 }
 
+function armHtml(a) {
+  const ok = a.gate.decision === 'promote';
+  const checks = a.gate.checks.map(c => '<tr><td>' + (c.pass ? '&#10003;' : '&#10007;') + '</td><td>' + esc(c.check) + '</td><td>' + (c.value > 0 ? '+' : '') + Number(c.value).toFixed(2) + ' pts</td></tr>').join('');
+  const rows = a.rows.map(x => { const d = x.after - x.before; return '<tr><td>' + esc(x.name) + '</td><td>' + f1(x.before) + '%</td><td>' + f1(x.after) + '%</td><td>' + (d > 0 ? '+' : '') + f1(d) + '</td></tr>'; }).join('');
+  return '<h3>' + esc(a.title) + ' <span class="chip ' + (ok ? 'good' : 'bad') + '">' + (ok ? 'PROMOTED' : 'REJECTED') + ' by the gate</span></h3>' +
+    '<div class="scroll"><table><thead><tr><th></th><th>Gate check (validation slices)</th><th>Result</th></tr></thead><tbody>' + checks + '</tbody></table></div>' +
+    '<div class="scroll" style="margin-top:8px"><table><thead><tr><th>Untouched test slices</th><th>Before</th><th>After</th><th>Change (pts)</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+function renderAdapt(r) {
+  const ad = r.adaptation;
+  show('c-adapt', !!ad);
+  if (!ad) return;
+  $('adapt-sub').textContent = ad.sub || '';
+  $('adapt-arms').innerHTML = armHtml(ad.arm_a) + armHtml(ad.arm_b);
+  $('kpis').insertAdjacentHTML('beforeend', kpi('DoS flagged after adaptation', f1(ad.arm_b.rows[0].after) + '%', '#0d9488'));
+  const cv = ad.curve || [];
+  const col = x => (x.gate === 'reject' ? '#e11d48' : '#0d9488');
+  const pc = ['#94a3b8'].concat(cv.map(col));
+  mk('curveChart', { type: 'line',
+    data: { labels: ['0 (before)'].concat(cv.map(x => String(x.confirmed))),
+      datasets: [
+        { label: 'DoS flagged', data: [ad.baseline.dos].concat(cv.map(x => x.dos)), borderColor: '#4f46e5', backgroundColor: pc, pointBackgroundColor: pc, pointBorderColor: pc, tension: .25, pointRadius: 6, borderWidth: 2 },
+        { label: 'Normal flagged (false alarms)', data: [ad.baseline.normal].concat(cv.map(x => x.normal)), borderColor: '#d97706', backgroundColor: '#d97706', borderDash: [6, 4], tension: .25, pointRadius: 3, borderWidth: 2 }] },
+    options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { position: 'bottom' } },
+      scales: { x: { title: { display: true, text: 'Flows reviewed and confirmed by the analyst (half attack, half normal)' } },
+        y: { beginAtZero: true, suggestedMax: 100, title: { display: true, text: '% flagged' } } } } });
+  $('curve-table').innerHTML = '<table><thead><tr><th>Flows reviewed</th><th>Gate</th><th>DoS flagged</th><th>Normal flagged</th><th>New-network false alarms, change on validation</th></tr></thead><tbody>' +
+    cv.map(x => '<tr><td>' + esc(x.confirmed) + '</td><td><span class="chip ' + (x.gate === 'reject' ? 'bad' : 'good') + '">' + (x.gate === 'reject' ? 'REJECTED' : 'PROMOTED') +
+      '</span></td><td>' + f1(x.dos) + '%</td><td>' + f1(x.normal) + '%</td><td>' + (x.net == null ? '-' : (x.net > 0 ? '+' : '') + Number(x.net).toFixed(2) + ' pts') + '</td></tr>').join('') + '</tbody></table>';
+}
 async function load(id) {
   try {
     const r = await fetch('/api/runs/' + encodeURIComponent(id));
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    render(await r.json());
+    const data = await r.json(); render(data); renderAdapt(data);
   } catch (e) { banner('Could not load run: ' + e.message); }
 }
 async function init() {

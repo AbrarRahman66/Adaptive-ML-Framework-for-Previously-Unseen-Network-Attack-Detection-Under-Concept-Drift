@@ -60,12 +60,15 @@ tr:last-child td{border-bottom:none}
 <body>
 <header>
   <div><h1>Network Intrusion Monitor<small>Eigen Tech &middot; hybrid Random Forest + XGBoost + autoencoder</small></h1></div>
-<a href="/experiments" class="navlink">Experiments</a><a href="/results" class="navlink">Results</a><a href="/database" class="navlink">Database</a><span class="pill" id="pill">Connecting...</span>
+<a href="/review" class="navlink">Review</a><a href="/models" class="navlink">Models</a><a href="/experiments" class="navlink">Experiments</a><a href="/results" class="navlink">Results</a><a href="/database" class="navlink">Database</a><span class="pill" id="pill">Connecting...</span>
   <span class="muted" id="expinfo"></span>
   <div class="spacer"></div>
   <div class="controls">
+    <label>Replay source <select id="src"><option value="test">IDS2025 test flows</option><option value="dos_day">IDS2018 DoS day</option><option value="bot_day">IDS2018 Botnet day</option><option value="web_day">IDS2018 Web attack day</option></select></label>
     <label>Replay rate <input type="range" id="rate" min="1" max="100" value="10"> <b id="rateval">10</b> flows/s</label>
-    <button class="primary" id="go" onclick="toggleSim()">Replay stored test flows</button>
+    <span class="pill off" id="capture-pill">Capture off</span>
+    <button class="primary" id="monitor-go" onclick="toggleMonitor()">Start live monitoring</button>
+    <button class="ghost" id="go" onclick="toggleSim()">Replay stored test flows</button>
     <button class="ghost" onclick="resetDemo()">Reset demo data</button>
   </div>
 </header>
@@ -82,7 +85,7 @@ tr:last-child td{border-bottom:none}
     <div class="kpi"><span>Drift events</span><b id="k-drift">0</b></div>
   </section>
 
-  <section class="card"><h2>Live flow predictions <small id="liveinfo">Waiting for live flows</small></h2><div class="scroll"><table><thead><tr><th>Prediction</th><th>Flow</th><th>Time</th><th>Predicted class</th><th>Verdict</th><th>Confidence</th></tr></thead><tbody id="live-recent"></tbody></table></div></section>
+  <section class="card"><h2>Live flow predictions <small id="liveinfo">Waiting for live flows</small></h2><div class="scroll"><table><thead><tr><th>Prediction</th><th>Flow</th><th>Time</th><th>Predicted class</th><th>Verdict</th><th>Confidence</th><th>Model version</th></tr></thead><tbody id="live-recent"></tbody></table></div></section>
 
   <section class="grid g-2-1">
     <div class="card"><h2>Reconstruction error <small>last 120 flows; higher means stranger traffic</small></h2><div class="chart"><canvas id="errChart"></canvas></div></div>
@@ -90,11 +93,13 @@ tr:last-child td{border-bottom:none}
   </section>
 
   <section class="grid g-2-1b">
-    <div class="card"><h2>Alert queue <small>status: new</small></h2><div class="scroll"><table><thead><tr><th>ID</th><th>Verdict</th><th>Severity</th><th>Confidence</th><th>True label</th><th>Action</th></tr></thead><tbody id="alerts"></tbody></table></div></div>
-    <div class="card"><h2>Drift events <small>ADWIN on autoencoder error</small></h2><div class="scroll"><table><thead><tr><th>#</th><th>Time</th><th>Detector</th><th>Error at detection</th></tr></thead><tbody id="drift"></tbody></table></div></div>
+    <div class="card"><h2>Suspicious flow alerts <small>one row per flagged flow; not an aggregated incident</small></h2><div class="scroll"><table><thead><tr><th>ID</th><th>Verdict</th><th>Severity</th><th>Confidence</th><th>True label</th><th>Action</th></tr></thead><tbody id="alerts"></tbody></table></div></div>
+    <div class="card"><h2>Confirmed score shifts <small>ADWIN + Page-Hinkley proxy; live flows only</small></h2><div class="scroll"><table><thead><tr><th>#</th><th>Time</th><th>Detector</th><th>Error at detection</th></tr></thead><tbody id="drift"></tbody></table></div></div>
   </section>
 
-  <section class="card"><h2>Recent predictions <small>newest first</small></h2><div class="scroll"><table><thead><tr><th>ID</th><th>Flow</th><th>Verdict</th><th>Detail</th><th>Confidence</th><th>RF</th><th>XGB</th><th>Recon error</th><th>True label</th><th>Alert</th></tr></thead><tbody id="recent"></tbody></table></div></section>
+  <section class="card"><h2>Model adaptation history <small>candidate gate and deployment status</small></h2><div class="scroll"><table><thead><tr><th>Event</th><th>Old version</th><th>Candidate</th><th>Decision</th><th>Created</th></tr></thead><tbody id="adaptations"></tbody></table></div></section>
+
+  <section class="card"><h2>Recent predictions <small>newest first</small></h2><div class="scroll"><table><thead><tr><th>ID</th><th>Flow</th><th>Verdict</th><th>Detail</th><th>Confidence</th><th>RF</th><th>XGB</th><th>Recon error</th><th>True label</th><th>Model version</th><th>Alert</th></tr></thead><tbody id="recent"></tbody></table></div></section>
 </main>
 
 <script>
@@ -135,6 +140,12 @@ function render(s) {
   $('k-drift').textContent = k.drift_total || 0;
   $('expinfo').textContent = 'experiment ' + s.exp;
 
+  const monitor = s.monitor || {};
+  $('capture-pill').textContent = monitor.running ? 'Capture on' : 'Capture off';
+  $('capture-pill').className = monitor.running ? 'pill live' : 'pill off';
+  $('monitor-go').textContent = monitor.running ? 'Stop live monitoring' : 'Start live monitoring';
+  $('monitor-go').className = monitor.running ? 'stop' : 'primary';
+
   errChart.data.labels = s.series.map(p => p.pred_id);
   errChart.data.datasets[0].data = s.series.map(p => p.recon_error);
   errChart.update();
@@ -144,6 +155,8 @@ function render(s) {
   $('alerts').innerHTML = s.alerts.length ? s.alerts.map(a =>
     '<tr><td>' + esc(a.alert_id) + '</td><td>' + badge(a.predicted_label) + '</td><td>' + sev(a.severity) +
     '</td><td>' + pct(a.confidence) + '</td><td>' + esc(a.true_label || '-') + '</td><td>' +
+    '<button class="mini" onclick="quickReview(' + Number(a.flow_id || 0) + ',\'attack\',' + Number(a.alert_id) + ')">Confirm attack</button>' +
+    '<button class="mini" onclick="quickReview(' + Number(a.flow_id || 0) + ',\'normal\',' + Number(a.alert_id) + ')">Confirm normal</button>' +
     '<button class="mini" onclick="setAlert(' + Number(a.alert_id) + ',\'ack\')">Acknowledge</button>' +
     '<button class="mini" onclick="setAlert(' + Number(a.alert_id) + ',\'closed\')">Close</button></td></tr>').join('')
     : '<tr><td colspan="6" class="empty">No open alerts.</td></tr>';
@@ -157,29 +170,48 @@ function render(s) {
   $('live-recent').innerHTML = liveRows.length ? liveRows.map(r =>
     '<tr><td>' + esc(r.pred_id) + '</td><td>' + esc(r.flow_id) + '</td><td>' + esc(r.ts || '-') +
     '</td><td>' + badge(r.predicted_label) + '</td><td>' + esc(r.final_verdict || '-') +
-    '</td><td>' + pct(r.confidence) + '</td></tr>').join('') :
-    '<tr><td colspan="6" class="empty">No live predictions yet. Start capture and run the CSV sender; stored test replay is separate.</td></tr>'
+    '</td><td>' + pct(r.confidence) + '</td><td>' + esc(r.model_version || '-') + '</td></tr>').join('') :
+    '<tr><td colspan="7" class="empty">No live predictions yet. Start live monitoring; each completed flow is sent directly to the model. Stored test replay is separate.</td></tr>'
 
   $('recent').innerHTML = s.recent.length ? s.recent.map(r =>
     '<tr><td>' + esc(r.pred_id) + '</td><td>' + esc(r.flow_id) + '</td><td>' + badge(r.predicted_label) +
     '</td><td class="muted">' + esc(r.final_verdict || '-') + '</td><td>' + pct(r.confidence) + '</td><td>' + num(r.rf_prob_attack, 2) +
     '</td><td>' + num(r.xgb_prob_attack, 2) + '</td><td>' + num(r.recon_error) + '</td><td>' + esc(r.true_label || '-') +
-    '</td><td>' + (r.severity ? sev(r.severity) + ' <span class="muted">' + esc(r.status) + '</span>' : '<span class="muted">-</span>') + '</td></tr>').join('')
-    : '<tr><td colspan="10" class="empty">No predictions yet. Live predictions appear after the sender posts flows.</td></tr>';
+    '</td><td>' + esc(r.model_version || '-') + '</td><td>' + (r.severity ? sev(r.severity) + ' <span class="muted">' + esc(r.status) + '</span>' : '<span class="muted">-</span>') + '</td></tr>').join('')
+    : '<tr><td colspan="11" class="empty">No predictions yet. Live predictions appear after CICFlowMeter sends completed flows.</td></tr>';
+
+  $('adaptations').innerHTML = (s.adaptations || []).length ? s.adaptations.map(a =>
+    '<tr><td>' + esc(a.event_id) + '</td><td>' + esc(a.old_version) + '</td><td>' +
+    esc(a.candidate_version) + '</td><td>' + esc(a.decision) + '</td><td>' +
+    esc(a.created_at || '-') + '</td></tr>').join('') :
+    '<tr><td colspan="5" class="empty">No adaptation attempts recorded.</td></tr>';
 
   running = !!(s.sim && s.sim.running);
   const g = $('go');
   g.textContent = running ? 'Stop replay' : 'Replay stored test flows';
   g.className = running ? 'stop' : 'primary';
-  showBanner(s.sim && s.sim.last_error ? s.sim.last_error : '');
+  showBanner((monitor.error || '') || (s.sim && s.sim.last_error ? s.sim.last_error : ''));
 }
 
+async function toggleMonitor() {
+  const runningNow = $('capture-pill').textContent === 'Capture on';
+  const response = await fetch(runningNow ? '/api/monitor/stop' : '/api/monitor/start', { method: 'POST' });
+  if (!response.ok) showBanner(await response.text());
+}
 async function toggleSim() {
   if (running) await fetch('/api/sim/stop', { method: 'POST' });
-  else await fetch('/api/sim/start?rate=' + $('rate').value, { method: 'POST' });
+  else await fetch('/api/sim/start?rate=' + $('rate').value + '&split=' + $('src').value, { method: 'POST' });
 }
 $('rate').addEventListener('input', () => { $('rateval').textContent = $('rate').value; });
-$('rate').addEventListener('change', async () => { if (running) await fetch('/api/sim/start?rate=' + $('rate').value, { method: 'POST' }); });
+$('rate').addEventListener('change', async () => { if (running) await fetch('/api/sim/start?rate=' + $('rate').value + '&split=' + $('src').value, { method: 'POST' }); });
+async function quickReview(flowId, label, alertId) {
+  if (!flowId) { showBanner('This alert is missing its linked flow. Open the Review page for details.'); return; }
+  const attack_family = label === 'attack' ? (prompt('Attack family, if known:') || '') : '';
+  const notes = prompt('Analyst notes (optional):') || '';
+  const r = await fetch('/api/review', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ flow_id: flowId, label, alert_id: alertId, attack_family, notes }) });
+  if (!r.ok) { const e = await r.json(); showBanner(e.detail || 'Could not save analyst review.'); }
+}
 async function setAlert(id, status) { await fetch('/api/alerts/' + id + '?status=' + status, { method: 'PATCH' }); }
 async function resetDemo() {
   if (!confirm('Delete all predictions, alerts and drift events of the current run so the demo can start fresh?')) return;

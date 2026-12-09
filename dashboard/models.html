@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eigen Tech | Models</title>
+<!-- paste your favicon <link> line here -->
+<style>
+:root{--bg:#f5f7fa;--card:#fff;--line:#e5e9f0;--text:#1e293b;--muted:#64748b;--accent:#4f46e5}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:14px}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 28px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+header h1{font-size:18px;margin:0}.sp{flex:1}
+a{color:var(--accent);font-weight:600;text-decoration:none}
+main{padding:22px 28px;max-width:1150px;margin:0 auto}
+#banner{display:none;background:#fef3c7;color:#92400e;border:1px solid #fde68a;border-radius:8px;padding:9px 14px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin-bottom:16px}
+.card h2{font-size:15px;margin:0 0 6px}
+.muted{color:var(--muted)}
+.big{font-size:26px;font-weight:700;margin:6px 0}
+.pill{padding:3px 11px;border-radius:999px;background:#e2e8f0;font-size:12px;font-weight:600;margin-left:8px;vertical-align:middle}
+.pill.run{background:#fef3c7;color:#92400e}.pill.ok{background:#ccfbf1;color:#0f766e}.pill.bad{background:#ffe4e6;color:#be123c}
+.chip{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:999px;padding:3px 11px;font-size:12px;font-weight:600}
+.chip.good{background:#ccfbf1;color:#0f766e}.chip.bad{background:#ffe4e6;color:#be123c}
+button{font:inherit;border:1px solid var(--line);background:#fff;color:var(--text);padding:7px 14px;border-radius:8px;cursor:pointer}
+button.go{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:600}
+button:disabled{opacity:.45;cursor:default}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:8px;border-bottom:1px solid #f1f4f8;vertical-align:top}
+tr:last-child td{border-bottom:none}
+.wrap{max-width:380px;color:var(--muted)}
+.rep{margin-top:6px;font-size:12px;color:var(--text)}
+.barwrap{display:flex;align-items:center;gap:8px;min-width:140px}
+.barwrap .bar{height:8px;border-radius:4px;background:#4f46e5}
+</style></head>
+<body>
+<header><h1>Models &amp; Deployment</h1><div class="sp"></div><a href="/">Live monitor</a><a href="/review">Review</a><a href="/review">Review</a><a href="/models">Models</a><a href="/experiments">Experiments</a><a href="/results">Results</a><a href="/database">Database</a></header>
+<main>
+  <div id="banner"></div>
+  <section class="card">
+    <h2>Live model <span class="pill" id="pill">Loading...</span></h2>
+    <div class="big" id="active">-</div>
+    <div class="muted" id="activeinfo"></div>
+    <div class="muted" id="since"></div>
+    <p id="swapmsg" style="margin:10px 0 0"></p>
+    <p id="swaperr" style="margin:4px 0 0;color:#be123c"></p>
+    <p style="margin:12px 0 0"><button id="rb" onclick="rollback()" disabled>Roll back</button></p>
+    <p class="muted" style="margin:10px 0 0">Activating a version restarts the model service (about a minute). The stream stops, and the monitor starts fresh counters for the new version. Candidates rejected by the promotion gate cannot be activated.</p>
+  </section>
+  <section class="card">
+    <h2>Versions</h2>
+    <div class="scroll"><table><thead><tr><th>Version</th><th>Gate</th><th>What it is</th><th>Built</th><th>Features</th><th>Alarm threshold</th><th></th></tr></thead><tbody id="vers"></tbody></table></div>
+  </section>
+  <section class="card">
+    <h2>How each version scored the same flows</h2>
+    <p class="muted">IDS2018 DoS day, flows after 09:39:30 that no analyst reviewed, replayed through the live pipeline. Only flows that this version actually scored are counted.</p>
+    <div class="scroll"><table><thead><tr><th>Version</th><th>Experiment</th><th>DoS flows</th><th>DoS flagged</th><th>Normal flows</th><th>Normal flagged (false alarms)</th></tr></thead><tbody id="cmp"></tbody></table></div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const f1 = v => (v == null ? '-' : Number(v).toFixed(1));
+let state = null;
+function banner(m) { const b = $('banner'); b.style.display = m ? 'block' : 'none'; b.textContent = m || ''; }
+function bar(v) { return '<div class="barwrap"><div class="bar" style="width:' + Math.max(0, Math.min(100, v || 0)) + '%"></div><span>' + f1(v) + '%</span></div>'; }
+function gateChip(v) {
+  if (v.original) return '<span class="chip">ORIGINAL</span>';
+  if (v.gate === 'promote') return '<span class="chip good">PROMOTED</span>';
+  if (v.gate === 'reject') return '<span class="chip bad">REJECTED</span>';
+  return '<span class="chip">BASELINE</span>';
+}
+function reportHtml(r) {
+  if (!r || !r.checks) return '';
+  return '<div class="rep">' + r.checks.map(c => '<div>' + (c.pass ? '&#10003; ' : '&#10007; ') + esc(c.check) + ' <b>(' + (c.value > 0 ? '+' : '') + Number(c.value).toFixed(2) + ' pts)</b></div>').join('') +
+    '<div class="muted" style="margin-top:4px">' + esc(r.summary || '') + '</div></div>';
+}
+function render(s, cmp) {
+  state = s;
+  const busy = s.swap.busy, pill = $('pill');
+  if (busy) { pill.textContent = 'Switching...'; pill.className = 'pill run'; }
+  else if (s.active) { pill.textContent = 'Running'; pill.className = 'pill ok'; }
+  else { pill.textContent = 'Model service not reachable'; pill.className = 'pill bad'; }
+  $('active').textContent = s.active || '-';
+  $('activeinfo').textContent = s.health ? 'experiment ' + s.health.exp_id + ' | ' + s.health.n_features + ' features | ' + s.health.threshold : '';
+  $('since').textContent = s.since ? 'Last activation from this page: ' + s.since : '';
+  $('swapmsg').textContent = busy ? s.swap.message + ' (' + s.swap.elapsed + ' s)' : (s.swap.message || '');
+  $('swaperr').textContent = s.swap.error || '';
+  const rb = $('rb');
+  rb.disabled = busy || !s.previous || s.previous === s.active;
+  rb.textContent = s.previous ? 'Roll back to ' + s.previous : 'Roll back (no previous model yet)';
+  $('vers').innerHTML = s.versions.map(v => '<tr><td><b>' + esc(v.version) + '</b></td><td>' + gateChip(v) + '</td><td class="wrap">' +
+    esc(v.notes || v.trained_on || '') + reportHtml(v.report) + '</td><td>' + esc(v.created || '-') + '</td><td>' + esc(v.n_features) + '</td><td>' +
+    (v.threshold == null ? '-' : Number(v.threshold).toFixed(4)) + '</td><td>' +
+    (v.active ? '<span class="chip good">LIVE</span>' : (v.gate === 'reject' || busy ? '<button disabled>Activate</button>' : '<button class="go" data-v="' + esc(v.version) + '" onclick="activate(this.dataset.v)">Activate</button>')) +
+    '</td></tr>').join('');
+  const by = {};
+  cmp.forEach(r => { const o = by[r.exp_id] = by[r.exp_id] || { version: r.version }; o[r.cls === 'DoS/DDoS' ? 'dos' : r.cls === 'Normal' ? 'normal' : 'other'] = r; });
+  const ids = Object.keys(by).sort((a, b) => a - b);
+  $('cmp').innerHTML = ids.length ? ids.map(id => { const o = by[id];
+    return '<tr><td><b>' + esc(o.version) + '</b></td><td>' + esc(id) + '</td><td>' + (o.dos ? Number(o.dos.flows).toLocaleString() : '-') + '</td><td>' + (o.dos ? bar(o.dos.flagged) : '-') +
+      '</td><td>' + (o.normal ? Number(o.normal.flows).toLocaleString() : '-') + '</td><td>' + (o.normal ? bar(o.normal.flagged) : '-') + '</td></tr>'; }).join('')
+    : '<tr><td colspan="6" class="muted">No scored DoS-day flows yet. Stream the IDS2018 DoS day on the monitor.</td></tr>';
+}
+async function activate(v) {
+  if (!confirm('Switch the live model to ' + v + '?\n\nThe model service restarts (about a minute), the stream stops, and the monitor starts fresh counters for this version.')) return;
+  const r = await fetch('/api/models/activate?version=' + encodeURIComponent(v), { method: 'POST' });
+  if (!r.ok) { const e = await r.json(); alert(e.detail || 'Could not start'); }
+  poll();
+}
+function rollback() { if (state && state.previous) activate(state.previous); }
+async function poll() {
+  try {
+    const [m, c] = await Promise.all([fetch('/api/models').then(r => { if (!r.ok) throw new Error('models HTTP ' + r.status); return r.json(); }),
+                                      fetch('/api/models/compare').then(r => r.ok ? r.json() : [])]);
+    render(m, c); banner('');
+  } catch (e) { banner('Could not load: ' + e.message); }
+}
+poll(); setInterval(poll, 2000);
+</script>
+</body></html>
