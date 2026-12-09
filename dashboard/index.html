@@ -60,10 +60,11 @@ tr:last-child td{border-bottom:none}
 <body>
 <header>
   <div><h1>Network Intrusion Monitor<small>Eigen Tech &middot; hybrid Random Forest + XGBoost + autoencoder</small></h1></div>
-<a href="/experiments" class="navlink">Experiments</a><a href="/results" class="navlink">Results</a><a href="/database" class="navlink">Database</a><span class="pill" id="pill">Connecting...</span>
+<a href="/models" class="navlink">Models</a><a href="/experiments" class="navlink">Experiments</a><a href="/results" class="navlink">Results</a><a href="/database" class="navlink">Database</a><span class="pill" id="pill">Connecting...</span>
   <span class="muted" id="expinfo"></span>
   <div class="spacer"></div>
   <div class="controls">
+<label>Replay <select id="src"><option value="test">IDS2025 test flows</option><option value="dos_day">IDS2018 DoS day (15 Feb)</option><option value="bot_day">IDS2018 Botnet day (2 Mar)</option><option value="web_day">IDS2018 Web-attack day (22 Feb)</option></select></label>
     <label>Rate <input type="range" id="rate" min="1" max="100" value="10"> <b id="rateval">10</b> flows/s</label>
     <button class="primary" id="go" onclick="toggleSim()">Start stream</button>
     <button class="ghost" onclick="resetDemo()">Reset demo data</button>
@@ -87,10 +88,11 @@ tr:last-child td{border-bottom:none}
 
   <section class="grid g-2-1b">
     <div class="card"><h2>Alert queue <small>status: new</small></h2><div class="scroll"><table><thead><tr><th>ID</th><th>Verdict</th><th>Severity</th><th>Confidence</th><th>True label</th><th>Action</th></tr></thead><tbody id="alerts"></tbody></table></div></div>
-    <div class="card"><h2>Drift events <small>ADWIN on autoencoder error</small></h2><div class="scroll"><table><thead><tr><th>#</th><th>Time</th><th>Detector</th><th>Error at detection</th></tr></thead><tbody id="drift"></tbody></table></div></div>
+    <div class="card"><h2>Drift events 
+<div class="kpi"><span>Replay clock</span><b id="k-clock" style="font-size:16px">-</b></div> <small>ADWIN on autoencoder error</small></h2><div class="scroll"><table><thead><tr><th>#</th><th>Time</th><th>Detector</th><th>Error at detection</th></tr></thead><tbody id="drift"></tbody></table></div></div>
   </section>
 
-  <section class="card"><h2>Recent predictions <small>newest first</small></h2><div class="scroll"><table><thead><tr><th>ID</th><th>Flow</th><th>Verdict</th><th>Detail</th><th>Confidence</th><th>RF</th><th>XGB</th><th>Recon error</th><th>True label</th><th>Alert</th></tr></thead><tbody id="recent"></tbody></table></div></section>
+  <section class="card"><h2>Recent predictions <small>newest first</small></h2><div class="scroll"><table><thead><tr><th>ID</th><th>Flow</th><th>Flow time</th><th>Verdict</th><th>Detail</th><th>Confidence</th><th>RF</th><th>XGB</th><th>Recon error</th><th>True label</th><th>Alert</th></tr></thead><tbody id="recent"></tbody></table></div></section>
 </main>
 
 <script>
@@ -127,6 +129,7 @@ function render(s) {
   $('k-alerts').textContent = (k.open_alerts || 0).toLocaleString();
   $('k-rate').textContent = (k.rate || 0) + '/s';
   $('k-drift').textContent = k.drift_total || 0;
+  $('k-clock').textContent = k.clock || '-';
   $('expinfo').textContent = 'experiment ' + s.exp;
 
   errChart.data.labels = s.series.map(p => p.pred_id);
@@ -147,13 +150,14 @@ function render(s) {
     : '<tr><td colspan="4" class="empty">No drift detected yet.</td></tr>';
 
   $('recent').innerHTML = s.recent.length ? s.recent.map(r =>
-    '<tr><td>' + esc(r.pred_id) + '</td><td>' + esc(r.flow_id) + '</td><td>' + badge(r.predicted_label) +
+    '<tr><td>' + esc(r.pred_id) + '</td><td>' + esc(r.flow_id) + '</td><td class="muted">' + esc(r.flow_time || '-') + '</td><td>' + badge(r.predicted_label) +
     '</td><td class="muted">' + esc(r.final_verdict || '-') + '</td><td>' + pct(r.confidence) + '</td><td>' + num(r.rf_prob_attack, 2) +
     '</td><td>' + num(r.xgb_prob_attack, 2) + '</td><td>' + num(r.recon_error) + '</td><td>' + esc(r.true_label || '-') +
     '</td><td>' + (r.severity ? sev(r.severity) + ' <span class="muted">' + esc(r.status) + '</span>' : '<span class="muted">-</span>') + '</td></tr>').join('')
     : '<tr><td colspan="10" class="empty">No predictions yet. Press Start stream.</td></tr>';
 
   running = !!(s.sim && s.sim.running);
+if (running && s.sim.split) $('src').value = s.sim.split;
   const g = $('go');
   g.textContent = running ? 'Stop stream' : 'Start stream';
   g.className = running ? 'stop' : 'primary';
@@ -162,10 +166,10 @@ function render(s) {
 
 async function toggleSim() {
   if (running) await fetch('/api/sim/stop', { method: 'POST' });
-  else await fetch('/api/sim/start?rate=' + $('rate').value, { method: 'POST' });
+  else await fetch('/api/sim/start?rate=' + $('rate').value + '&split=' + $('src').value + '&split=' + $('src').value, { method: 'POST' });
 }
 $('rate').addEventListener('input', () => { $('rateval').textContent = $('rate').value; });
-$('rate').addEventListener('change', async () => { if (running) await fetch('/api/sim/start?rate=' + $('rate').value, { method: 'POST' }); });
+$('rate').addEventListener('change', async () => { if (running) await fetch('/api/sim/start?rate=' + $('rate').value + '&split=' + $('src').value + '&split=' + $('src').value, { method: 'POST' }); });
 async function setAlert(id, status) { await fetch('/api/alerts/' + id + '?status=' + status, { method: 'PATCH' }); }
 async function resetDemo() {
   if (!confirm('Delete all predictions, alerts and drift events of the current run so the demo can start fresh?')) return;

@@ -32,7 +32,7 @@ async def require_login(request: Request, call_next):
         return Response("Login required", status_code=401,
                         headers={"WWW-Authenticate": 'Basic realm="Eigen Tech NIDS"'})
     return await call_next(request)
-sim = {"running": False, "rate": 10, "ticks": 0, "last_error": ""}
+sim = {"running": False, "rate": 10, "ticks": 0, "last_error": "", "split": "test"}
 
 
 def sim_loop():
@@ -41,7 +41,7 @@ def sim_loop():
             t0 = time.time()
             try:
                 r = requests.post(MODEL_API + "/predict/stored",
-                                  params={"limit": sim["rate"], "split": "test"}, timeout=60)
+                                  params={"limit": sim["rate"], "split": sim["split"]}, timeout=60)
                 sim["last_error"] = "" if r.ok else "Model API returned HTTP " + str(r.status_code)
                 sim["ticks"] += 1
             except Exception as e:
@@ -66,7 +66,21 @@ def rows(c, sql, **p):
     return [dict(r) for r in c.execute(text(sql), p).mappings().all()]
 
 
+_exp_cache = {"t": 0.0, "v": None}
+
+
 def active_exp(c):
+    now = time.time()
+    if now - _exp_cache["t"] > 3:
+        _exp_cache["t"] = now
+        try:
+            v = requests.get(MODEL_API + "/health", timeout=1.5).json().get("exp_id")
+            if v:
+                _exp_cache["v"] = v
+        except Exception:
+            pass
+    if _exp_cache["v"]:
+        return _exp_cache["v"]
     e = c.execute(text("SELECT MAX(exp_id) FROM experiments WHERE model LIKE 'Hybrid%'")).scalar()
     if e is None:
         e = c.execute(text("SELECT MAX(exp_id) FROM experiments")).scalar()
@@ -84,7 +98,7 @@ def snapshot():
         drift_total = c.execute(text("SELECT COUNT(*) FROM drift_events WHERE exp_id=:e"), {"e": exp}).scalar()
         recent = rows(c, """SELECT p.pred_id, p.flow_id, p.predicted_label, p.final_verdict, p.confidence,
                 p.rf_prob_attack, p.xgb_prob_attack, p.recon_error, p.anomaly_flag,
-                f.label AS true_label, a.severity, a.status
+                f.label AS true_label, f.ts AS flow_time, a.severity, a.status
             FROM predictions p
             LEFT JOIN flows f ON f.flow_id = p.flow_id
             LEFT JOIN alerts a ON a.pred_id = p.pred_id
@@ -100,8 +114,13 @@ def snapshot():
         series = rows(c, "SELECT pred_id, recon_error FROM predictions "
                          "WHERE exp_id=:e AND recon_error IS NOT NULL ORDER BY pred_id DESC LIMIT 120", e=exp)
     series.reverse()
+    for r in recent:
+        r["flow_time"] = str(r["flow_time"]) if r.get("flow_time") else None
+    with engine.connect() as c2:
+        clock = c2.execute(text("SELECT f.ts FROM predictions p JOIN flows f ON f.flow_id=p.flow_id "
+                                "WHERE p.exp_id=:e ORDER BY p.pred_id DESC LIMIT 1"), {"e": exp}).scalar()
     return {"exp": exp,
-            "kpi": {"total": sum(mix.values()), "mix": mix, "open_alerts": open_alerts, "drift_total": drift_total},
+            "kpi": {"total": sum(mix.values()), "mix": mix, "open_alerts": open_alerts, "drift_total": drift_total, "clock": str(clock) if clock else None},
             "recent": recent, "alerts": alerts, "drift": drift, "series": series}
 
 
@@ -128,8 +147,11 @@ def stream():
 
 
 @app.post("/api/sim/start")
-def sim_start(rate: int = 10):
+def sim_start(rate: int = 10, split: str = "test"):
+    if split not in ("test", "dos_day", "bot_day", "web_day"):
+        raise HTTPException(400, "unknown replay source")
     sim["rate"] = max(1, min(rate, 200))
+    sim["split"] = split
     sim["running"] = True
     return sim
 
@@ -342,14 +364,38 @@ def run_job(run_id, cmd, run_dir, cfg):
             job["error"] = "Training script failed (exit code %s). See the log." % rc
         else:
             with open(log_path, encoding="utf-8", errors="replace") as fh:
-                res = build_results(run_id, run_dir, cfg, fh.read())
+                log_text = fh.read()
+            if cfg.get("kind") == "adapt":
+                res = build_adapt_results(run_id, run_dir, cfg)
+            else:
+                res = build_results(run_id, run_dir, cfg, log_text)
             with open(os.path.join(run_dir, "results.json"), "w", encoding="utf-8") as fh:
                 json.dump(res, fh)
     except Exception as e:
         job["error"] = str(e)[:200]
+    try:
+        if job.get("exp_id"):
+            p = {"run_id": run_id, "train": cfg["train"], "tests": cfg["tests"],
+                 "status": "failed" if job["error"] else "finished"}
+            rp = os.path.join(run_dir, "results.json")
+            if os.path.isfile(rp):
+                with open(rp, encoding="utf-8") as fh:
+                    r = json.load(fh)
+                if r.get("in_dataset"):
+                    p["accuracy"] = round(r["in_dataset"]["accuracy"], 4)
+                    p["false_alarm_pct"] = r["in_dataset"]["false_alarm_pct"]
+                    if r.get("unseen_in_dataset"):
+                        p["unseen_hybrid_pct"] = r["unseen_in_dataset"]["hybrid_pct"]
+                if r.get("adaptation"):
+                    p["gate_arm_a"] = r["adaptation"]["arm_a"]["gate"]["decision"]
+                    p["gate_arm_b"] = r["adaptation"]["arm_b"]["gate"]["decision"]
+                    p["dos_flagged_after"] = r["adaptation"]["arm_b"]["rows"][0]["after"]
+            with engine.begin() as c:
+                c.execute(text("UPDATE experiments SET params=:p WHERE exp_id=:i"), {"p": json.dumps(p), "i": job["exp_id"]})
+    except Exception:
+        pass
     job["running"] = False
     job["done"] = True
-
 
 @app.get("/api/exp/datasets")
 def exp_datasets():
@@ -370,6 +416,15 @@ def exp_start(cfg: dict):
            "--exclude", ex, "--out", os.path.join(run_dir, "models")]
     if tests:
         cmd += ["--ids2018"] + [os.path.join(DATA_TEST, t) for t in tests]
+        params = {"run_id": run_id, "train": train, "tests": tests, "status": "running"}
+    job["exp_id"] = None
+    try:
+        with engine.begin() as c:
+            c.execute(text("INSERT INTO experiments (model, params, held_out_attack) VALUES ('Experiment RF+XGB+AE', :p, :h)"),
+                      {"p": json.dumps(params), "h": ex})
+            job["exp_id"] = c.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+    except Exception:
+        job["exp_id"] = None
     job.update(running=True, run_id=run_id, done=False, error="")
     threading.Thread(target=run_job, args=(run_id, cmd, run_dir, {"train": train, "exclude": ex, "tests": tests}), daemon=True).start()
     return {"run_id": run_id}
@@ -389,3 +444,254 @@ def exp_status():
 @app.get("/experiments")
 def experiments_page():
     return FileResponse(os.path.join(HERE, "experiments.html"))
+
+def register_exp(model, params, held):
+    try:
+        with engine.begin() as c:
+            c.execute(text("INSERT INTO experiments (model, params, held_out_attack) VALUES (:m, :p, :h)"),
+                      {"m": model, "p": json.dumps(params), "h": held})
+            return c.execute(text("SELECT LAST_INSERT_ID()")).scalar()
+    except Exception:
+        return None
+
+
+def build_adapt_results(run_id, run_dir, cfg):
+    with open(os.path.join(run_dir, "adaptation_results.json"), encoding="utf-8") as fh:
+        ar = json.load(fh)
+    A, B = ar["arms"]
+    st = ar["settings"]
+
+    def rows(arm, spec):
+        out = []
+        for name, key, field in spec:
+            r = arm["results"][key]
+            b, a = r["before"][field], r["after"][field]
+            if b is not None and a is not None:
+                out.append({"name": name, "before": round(b, 1), "after": round(a, 1)})
+        return out
+
+    old = [("Old attack classes flagged (IDS2025 test)", "old_test", "attack"),
+           ("Old normal flagged (IDS2025 test)", "old_test", "normal")]
+    arm_a = {"title": "Arm A: adapt on confirmed IDS2025 DoS flows (%d), test transfer to IDS2018" % A["n_confirmed"],
+             "gate": A["gate"],
+             "rows": rows(A, [("IDS2025 DoS test flagged", "target_test", "attack"),
+                              ("IDS2018 DoS day: DoS flagged", "transfer", "attack"),
+                              ("IDS2018 DoS day: normal flagged (false alarms)", "transfer", "normal")] + old)}
+    arm_b = {"title": "Arm B: analyst confirms %d early IDS2018 flows, test on the later period" % B["n_confirmed"],
+             "gate": B["gate"],
+             "rows": rows(B, [("Later period: DoS flagged (IDS2018)", "target_test", "attack"),
+                              ("Later period: normal flagged (false alarms)", "target_test", "normal")] + old)}
+    bb, ba = B["results"]["target_test"]["before"], B["results"]["target_test"]["after"]
+    a_t = A["results"]["transfer"]
+    take = [
+        "With %d reviewed flows from the new environment, DoS flagged on the later period of the IDS2018 DoS day moves from %.1f%% to %.1f%% (false alarms %.1f%% to %.1f%%); the gate decision was: %s."
+        % (st["confirm"], bb["attack"], ba["attack"], bb["normal"], ba["normal"], B["gate"]["decision"].upper()),
+        "Adapting on IDS2025 DoS flows alone moves IDS2018 DoS detection from %.1f%% to %.1f%%; the gate decision was: %s."
+        % (a_t["before"]["attack"], a_t["after"]["attack"], A["gate"]["decision"].upper()),
+        "Limits: the analyst is simulated, the reviewed flows come from the same campaign as the test period, the autoencoder is not adapted, and the gate limits (%.1f / %.1f / %.1f pts, minimum gain %.1f) are placeholders."
+        % (st["tol_fa"], st["tol_recall"], st["tol_net_fa"], st["min_gain"]),
+    ]
+    return {"run_id": run_id, "title": "Adaptation run: %d reviewed flows, IDS2018 DoS day" % st["confirm"],
+            "created": time.strftime("%Y-%m-%d %H:%M"), "source": "Run from the Experiments page",
+            "config": {"train": cfg["train"], "excluded": ["DoS/DDoS"],
+                       "models": ["Random Forest + XGBoost adapted", "Autoencoder unchanged"],
+                       "test": ["IDS2025 held-out split", "IDS2018 DoS day, later period"]},
+            "takeaways": take,
+            "adaptation": {"sub": "IDS2018 Thursday 15 Feb (DoS day). Classifiers retrained on confirmed flows plus a replay of old data; autoencoder unchanged. Reference: a model trained with DoS flags %.1f%% of DoS and %.1f%% of normal flows on this day."
+                           % (ar["reference"]["attack"], ar["reference"]["normal"]),
+                           "baseline": {"dos": round(bb["attack"], 1), "normal": round(bb["normal"], 1)},
+                           "curve": [{"confirmed": st["confirm"], "dos": round(ba["attack"], 1), "normal": round(ba["normal"], 1), "gate": B["gate"]["decision"], "net": B["gate"]["checks"][2]["value"]}],
+                           "arm_a": arm_a, "arm_b": arm_b}}
+
+
+@app.post("/api/exp/adapt")
+def exp_adapt(cfg: dict):
+    if job["running"]:
+        raise HTTPException(409, "A run is already in progress")
+    train = cfg.get("train")
+    if train not in scan(DATA_TRAIN):
+        raise HTTPException(400, "Unknown training dataset")
+    try:
+        confirm = int(cfg.get("confirm", 500))
+        tol_fa, tol_recall = float(cfg.get("tol_fa", 1)), float(cfg.get("tol_recall", 1))
+        min_gain, tol_net = float(cfg.get("min_gain", 5)), float(cfg.get("tol_net_fa", 1))
+    except Exception:
+        raise HTTPException(400, "Numbers expected")
+    if not (20 <= confirm <= 2000) or not all(0 <= v <= 100 for v in (tol_fa, tol_recall, min_gain, tol_net)):
+        raise HTTPException(400, "Value out of range")
+    pkg = os.path.join(TRAIN_DIR, "models_noDoS")
+    if not os.path.isfile(os.path.join(pkg, "ids2018_aligned_sample.csv.gz")):
+        raise HTTPException(400, "Baseline package models_noDoS not found. Run the baseline experiment first.")
+    run_id = "adapt_" + time.strftime("%Y%m%d_%H%M%S")
+    run_dir = os.path.join(RUNS_DIR, run_id)
+    os.makedirs(run_dir)
+    cmd = [sys.executable, "-u", os.path.join(TRAIN_DIR, "adapt_experiment.py"), "--ids2025", os.path.join(DATA_TRAIN, train),
+           "--pkg", "models_noDoS", "--out", run_dir, "--confirm", str(confirm), "--tol-fa", str(tol_fa),
+           "--tol-recall", str(tol_recall), "--min-gain", str(min_gain), "--tol-net-fa", str(tol_net)]
+    job["exp_id"] = register_exp("Adaptation (gated update)", {"run_id": run_id, "train": train, "confirm": confirm, "status": "running"}, "DoS/DDoS")
+    job.update(running=True, run_id=run_id, done=False, error="")
+    threading.Thread(target=run_job, args=(run_id, cmd, run_dir, {"kind": "adapt", "train": train, "tests": ["IDS2018 Thursday-15-02"]}), daemon=True).start()
+    return {"run_id": run_id}
+
+import psutil
+
+REGISTRY = os.path.abspath(os.path.join(HERE, "..", "..", "registry"))
+BACKEND_DIR = os.path.abspath(os.path.join(HERE, ".."))
+ORIGINAL_BUNDLE = os.path.join(BACKEND_DIR, "IDS_Project")
+ACTIVE_FILE = os.path.join(REGISTRY, "active.json")
+swap = {"busy": False, "target": "", "message": "", "error": "", "started": 0.0}
+REQUIRED = [("models", "random_forest.joblib"), ("models", "xgboost.json"), ("models", "autoencoder.keras"),
+            ("preprocessing", "imputer.joblib"), ("preprocessing", "scaler.joblib"),
+            ("configuration", "feature_names.json"), ("configuration", "thresholds.json"),
+            ("configuration", "model_metadata.json")]
+
+
+def read_json(p, default=None):
+    try:
+        with open(p, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def bundle_ok(d):
+    return all(os.path.isfile(os.path.join(d, *r)) for r in REQUIRED)
+
+
+def scan_bundles():
+    out, cands = {}, []
+    if os.path.isdir(REGISTRY):
+        cands += [os.path.join(REGISTRY, n) for n in sorted(os.listdir(REGISTRY))]
+    cands.append(ORIGINAL_BUNDLE)
+    for d in cands:
+        if not os.path.isdir(d) or not bundle_ok(d):
+            continue
+        meta = read_json(os.path.join(d, "configuration", "model_metadata.json"), {})
+        info = read_json(os.path.join(d, "registry_info.json"), {})
+        v = meta.get("model_version")
+        if not v:
+            continue
+        feats = read_json(os.path.join(d, "configuration", "feature_names.json"), [])
+        th = read_json(os.path.join(d, "configuration", "thresholds.json"), {})
+        out[v] = {"version": v, "path": d, "created": info.get("created") or meta.get("built") or "",
+                  "gate": info.get("gate", ""), "notes": info.get("notes") or meta.get("notes") or "",
+                  "trained_on": meta.get("trained_on", ""), "n_features": len(feats),
+                  "threshold": th.get(th.get("selected_threshold", ""), None),
+                  "original": os.path.abspath(d) == os.path.abspath(ORIGINAL_BUNDLE)}
+    return out
+
+
+def model_health():
+    try:
+        r = requests.get(MODEL_API + "/health", timeout=2)
+        return r.json() if r.ok else None
+    except Exception:
+        return None
+
+
+def stop_backend():
+    ps = []
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        cl = " ".join(p.info["cmdline"] or [])
+        if "uvicorn" in cl and "main:app" in cl:
+            ps.append(p)
+    for p in ps:
+        try:
+            for ch in p.children(recursive=True):
+                ch.terminate()
+            p.terminate()
+        except psutil.Error:
+            pass
+    gone, alive = psutil.wait_procs(ps, timeout=10)
+    for p in alive:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+    time.sleep(2)
+
+
+def start_backend(bundle_dir):
+    env = dict(os.environ, MODEL_DIR=bundle_dir, DATABASE_URL=DB_URL, PYTHONUNBUFFERED="1")
+    subprocess.Popen([sys.executable, "-m", "uvicorn", "main:app", "--port", "8001"], cwd=BACKEND_DIR, env=env,
+                     creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+
+
+def wait_for(version, timeout=240):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        h = model_health()
+        if h and h.get("model_version") == version and h.get("database"):
+            return True
+        time.sleep(2)
+    return False
+
+
+def do_switch(target, bundles, previous):
+    swap.update(busy=True, target=target, error="", started=time.time(), message="Stopping the current model service...")
+    sim["running"] = False
+    try:
+        stop_backend()
+        swap["message"] = "Starting the new model service (loading takes about a minute)..."
+        start_backend(bundles[target]["path"])
+        if wait_for(target):
+            with open(ACTIVE_FILE, "w", encoding="utf-8") as fh:
+                json.dump({"version": target, "previous": previous, "since": time.strftime("%Y-%m-%d %H:%M:%S")}, fh)
+            swap["message"] = "Done: %s is live. Press Start stream on the monitor." % target
+        else:
+            swap["message"] = "The new model service did not come up. Restoring the previous model..."
+            stop_backend()
+            if previous in bundles:
+                start_backend(bundles[previous]["path"])
+                wait_for(previous)
+            swap["error"] = "Activation of %s failed; the previous model (%s) was restored. Check the bundle." % (target, previous)
+    except Exception as e:
+        swap["error"] = "Switch failed: " + str(e)[:150]
+    swap["busy"] = False
+
+
+@app.get("/api/models")
+def models_state():
+    bundles = scan_bundles()
+    h = model_health()
+    active = h.get("model_version") if h else None
+    st = read_json(ACTIVE_FILE, {})
+    versions = []
+    for v, b in bundles.items():
+        b = {k: x for k, x in b.items() if k != "path"}
+        b["active"] = (v == active)
+        versions.append(b)
+    versions.sort(key=lambda x: x["created"] or "")
+    try:
+        with engine.connect() as c:
+            compare = rows(c, """SELECT JSON_UNQUOTE(JSON_EXTRACT(e.params,'$.model_version')) AS version, p.exp_id,
+                    f.label AS cls, COUNT(*) AS flows, ROUND(100*AVG(p.final_verdict <> 'normal'),1) AS flagged
+                FROM predictions p JOIN flows f ON f.flow_id = p.flow_id JOIN experiments e ON e.exp_id = p.exp_id
+                WHERE f.split = 'dos_day' AND f.ts >= '2018-02-15 09:39:30' AND e.model LIKE 'Hybrid%'
+                GROUP BY p.exp_id, version, f.label ORDER BY p.exp_id, f.label""")
+    except Exception:
+        compare = []
+    return {"active": active, "health": h, "previous": st.get("previous"), "since": st.get("since"),
+            "swap": dict(swap, elapsed=round(time.time() - swap["started"]) if swap["busy"] else 0),
+            "versions": versions, "compare": compare}
+
+
+@app.post("/api/models/activate")
+def models_activate(version: str):
+    bundles = scan_bundles()
+    if version not in bundles:
+        raise HTTPException(404, "Unknown version")
+    if swap["busy"] or job["running"]:
+        raise HTTPException(409, "Another operation is running")
+    if bundles[version]["gate"] == "reject":
+        raise HTTPException(400, "This candidate was rejected by the promotion gate and cannot be activated")
+    previous = (model_health() or {}).get("model_version")
+    if previous == version:
+        return {"ok": True, "message": "Already active"}
+    threading.Thread(target=do_switch, args=(version, bundles, previous), daemon=True).start()
+    return {"ok": True}
+
+
+@app.get("/models")
+def models_page():
+    return FileResponse(os.path.join(HERE, "models.html"))
