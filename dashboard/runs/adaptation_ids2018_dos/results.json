@@ -1,0 +1,55 @@
+{
+  "run_id": "adaptation_ids2018_dos",
+  "title": "Adaptation after drift: gated update on the IDS2018 DoS day",
+  "created": "2026-12-03",
+  "source": "Terminal runs (adapt_experiment.py, four-check gate); numbers copied from the printed output",
+  "config": {
+    "train": "IDS2025 (no DoS/DDoS)",
+    "excluded": ["DoS/DDoS"],
+    "models": ["Random Forest + XGBoost adapted", "Autoencoder unchanged"],
+    "test": ["IDS2025 held-out split", "IDS2018 DoS day, later period"]
+  },
+  "takeaways": [
+    "After an analyst confirms 50 to 500 flows from the early part of the day, DoS detection on the later period rises from 31.1% to about 92 to 93%. More reviewed flows add almost nothing.",
+    "The four-check gate promoted the update at 50, 100 and 500 reviewed flows and rejected it at 250: false alarms on the new network's normal traffic rose by 1.66 points on validation (7.5% to 8.9% on the test slice) while detection stayed the same. The earlier three-check gate would have promoted all four.",
+    "The update built from IDS2025 DoS flows was rejected: it caught 99.7% of IDS2025 DoS, but raised false alarms on old normal traffic by 3.8 points and on the new network by 1.2 points, and reached only 50.8% DoS detection on IDS2018.",
+    "Limits: the reviewed flows come from the same campaign as the test period, the analyst is simulated, one run per setting, the autoencoder is not adapted (about 7.5% false alarms remain), and the gate limits (1 / 1 / 1 points, minimum gain 5) are placeholders."
+  ],
+  "adaptation": {
+    "sub": "IDS2018 Thursday 15 Feb (DoS day). Classifiers retrained on confirmed flows plus a replay of old data; autoencoder unchanged. Gate thresholds are placeholders. Reference: a model trained with DoS flags 66.7% of DoS and 11.2% of normal flows on this day.",
+    "baseline": {"dos": 31.1, "normal": 7.5},
+    "curve": [
+      {"confirmed": 50, "dos": 91.6, "normal": 7.5, "gate": "promote", "net": -0.03},
+      {"confirmed": 100, "dos": 92.9, "normal": 7.6, "gate": "promote", "net": -0.03},
+      {"confirmed": 250, "dos": 92.7, "normal": 8.9, "gate": "reject", "net": 1.66},
+      {"confirmed": 500, "dos": 92.8, "normal": 7.5, "gate": "promote", "net": -0.10}
+    ],
+    "arm_a": {
+      "title": "Arm A: adapt on confirmed IDS2025 DoS flows (10,683), test transfer to IDS2018",
+      "gate": {"decision": "reject", "checks": [
+        {"check": "False alarms on old normal traffic rise by at most 1.0 pts", "value": 3.83, "pass": false},
+        {"check": "Recall on old attack classes drops by at most 1.0 pts", "value": -0.24, "pass": true},
+        {"check": "False alarms on the new network's normal traffic rise by at most 1.0 pts", "value": 1.16, "pass": false},
+        {"check": "Recall on the new attack improves by at least 5.0 pts", "value": 70.91, "pass": true}]},
+      "rows": [
+        {"name": "IDS2025 DoS test flagged", "before": 28.2, "after": 99.7},
+        {"name": "IDS2018 DoS day: DoS flagged", "before": 24.8, "after": 50.8},
+        {"name": "IDS2018 DoS day: normal flagged (false alarms)", "before": 9.1, "after": 10.4},
+        {"name": "Old attack classes flagged (IDS2025 test)", "before": 99.6, "after": 99.2},
+        {"name": "Old normal flagged (IDS2025 test)", "before": 1.2, "after": 5.1}]
+    },
+    "arm_b": {
+      "title": "Arm B: analyst confirms 500 early IDS2018 flows, test on the later period",
+      "gate": {"decision": "promote", "checks": [
+        {"check": "False alarms on old normal traffic rise by at most 1.0 pts", "value": 0.11, "pass": true},
+        {"check": "Recall on old attack classes drops by at most 1.0 pts", "value": -0.24, "pass": true},
+        {"check": "False alarms on the new network's normal traffic rise by at most 1.0 pts", "value": -0.10, "pass": true},
+        {"check": "Recall on the new attack improves by at least 5.0 pts", "value": 61.13, "pass": true}]},
+      "rows": [
+        {"name": "Later period: DoS flagged (IDS2018)", "before": 31.1, "after": 92.8},
+        {"name": "Later period: normal flagged (false alarms)", "before": 7.5, "after": 7.5},
+        {"name": "Old attack classes flagged (IDS2025 test)", "before": 99.6, "after": 99.5},
+        {"name": "Old normal flagged (IDS2025 test)", "before": 1.2, "after": 1.2}]
+    }
+  }
+}

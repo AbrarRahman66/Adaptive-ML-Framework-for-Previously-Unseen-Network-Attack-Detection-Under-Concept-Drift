@@ -535,8 +535,16 @@ def exp_adapt(cfg: dict):
 
 import psutil
 
-REGISTRY = os.path.abspath(os.path.join(HERE, "..", "..", "registry"))
-BACKEND_DIR = os.path.abspath(os.path.join(HERE, ".."))
+def _find_backend():
+    for p in (os.path.join(HERE, ".."), os.path.join(HERE, "..", "backend")):
+        p = os.path.abspath(p)
+        if os.path.isfile(os.path.join(p, "main.py")):
+            return p
+    return os.path.abspath(os.path.join(HERE, ".."))
+
+
+BACKEND_DIR = _find_backend()
+REGISTRY = os.environ.get("REGISTRY_DIR") or os.path.abspath(os.path.join(BACKEND_DIR, "..", "registry"))
 ORIGINAL_BUNDLE = os.path.join(BACKEND_DIR, "IDS_Project")
 ACTIVE_FILE = os.path.join(REGISTRY, "active.json")
 swap = {"busy": False, "target": "", "message": "", "error": "", "started": 0.0}
@@ -695,3 +703,217 @@ def models_activate(version: str):
 @app.get("/models")
 def models_page():
     return FileResponse(os.path.join(HERE, "models.html"))
+
+# ======================= Review, candidate building, drift guidance =======================
+import random
+
+REVIEW_MIN_PER_CLASS = 50
+REVIEW_MIN_TOTAL = 100
+
+
+def ensure_review_table():
+    try:
+        with engine.begin() as c:
+            c.execute(text("""CREATE TABLE IF NOT EXISTS review_labels (
+                review_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                flow_id BIGINT NOT NULL,
+                label ENUM('attack','normal') NOT NULL,
+                source ENUM('analyst','simulated') NOT NULL DEFAULT 'analyst',
+                pred_id BIGINT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE KEY uq_flow (flow_id),
+                CONSTRAINT fk_review_flow FOREIGN KEY (flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+            )"""))
+    except Exception as e:
+        print("review_labels table not created:", e)
+
+
+ensure_review_table()
+
+
+def review_counts(c):
+    out = {"attack": 0, "normal": 0, "simulated": 0, "total": 0,
+           "min_per_class": REVIEW_MIN_PER_CLASS, "min_total": REVIEW_MIN_TOTAL}
+    for r in rows(c, "SELECT label, source, COUNT(*) AS n FROM review_labels GROUP BY label, source"):
+        n = int(r["n"])
+        out[r["label"]] += n
+        out["total"] += n
+        if r["source"] == "simulated":
+            out["simulated"] += n
+    return out
+
+
+_snapshot_base = snapshot
+
+
+def snapshot():
+    s = _snapshot_base()
+    try:
+        with engine.connect() as c:
+            s["review"] = review_counts(c)
+            ids = [int(a["alert_id"]) for a in s["alerts"]]
+            if ids:
+                m = {r["alert_id"]: r["flow_id"] for r in rows(
+                    c, "SELECT a.alert_id, p.flow_id FROM alerts a JOIN predictions p ON p.pred_id=a.pred_id "
+                       "WHERE a.alert_id IN (" + ",".join(str(i) for i in ids) + ")")}
+                for a in s["alerts"]:
+                    a["flow_id"] = m.get(a["alert_id"])
+    except Exception:
+        s["review"] = {"attack": 0, "normal": 0, "simulated": 0, "total": 0,
+                       "min_per_class": REVIEW_MIN_PER_CLASS, "min_total": REVIEW_MIN_TOTAL}
+    return s
+
+
+_scan_bundles_base = scan_bundles
+
+
+def scan_bundles():
+    out = _scan_bundles_base()
+    for b in out.values():
+        b["report"] = read_json(os.path.join(b["path"], "gate_report.json"))
+    return out
+
+
+@app.get("/api/review/summary")
+def review_summary():
+    with engine.connect() as c:
+        s = review_counts(c)
+        exp = active_exp(c)
+        s["drift_total"] = c.execute(text("SELECT COUNT(*) FROM drift_events WHERE exp_id=:e"), {"e": exp}).scalar()
+    s["model"] = (model_health() or {}).get("model_version")
+    return s
+
+
+@app.get("/api/review/queue")
+def review_queue(limit: int = 30):
+    limit = max(1, min(int(limit), 100))
+    with engine.connect() as c:
+        exp = active_exp(c)
+        return rows(c, """SELECT a.alert_id, p.flow_id, f.ts AS flow_time, p.predicted_label, p.confidence,
+                p.recon_error, a.severity, f.label AS dataset_label
+            FROM alerts a JOIN predictions p ON p.pred_id = a.pred_id JOIN flows f ON f.flow_id = p.flow_id
+            LEFT JOIN review_labels r ON r.flow_id = f.flow_id
+            WHERE p.exp_id=:e AND a.status='new' AND r.flow_id IS NULL
+            ORDER BY a.alert_id DESC LIMIT :l""", e=exp, l=limit)
+
+
+@app.post("/api/review")
+def review_set(cfg: dict):
+    try:
+        fid = int(cfg.get("flow_id"))
+    except Exception:
+        raise HTTPException(400, "flow_id expected")
+    lab = cfg.get("label")
+    if lab not in ("attack", "normal"):
+        raise HTTPException(400, "label must be attack or normal")
+    aid = cfg.get("alert_id")
+    with engine.begin() as c:
+        if not c.execute(text("SELECT 1 FROM flows WHERE flow_id=:f"), {"f": fid}).first():
+            raise HTTPException(404, "Flow not found")
+        pid = c.execute(text("SELECT pred_id FROM alerts WHERE alert_id=:a"), {"a": int(aid)}).scalar() if aid else None
+        c.execute(text("INSERT INTO review_labels (flow_id, label, source, pred_id) VALUES (:f, :l, 'analyst', :p) "
+                       "ON DUPLICATE KEY UPDATE label=VALUES(label), source=VALUES(source), pred_id=VALUES(pred_id)"),
+                  {"f": fid, "l": lab, "p": pid})
+        if aid:
+            c.execute(text("UPDATE alerts SET status=:s WHERE alert_id=:a"),
+                      {"s": "ack" if lab == "attack" else "closed", "a": int(aid)})
+    return {"ok": True}
+
+
+@app.post("/api/review/simulate")
+def review_simulate(n: int = 500, window: float = 0.3):
+    n = max(20, min(int(n), 4000))
+    window = max(0.05, min(float(window), 1.0))
+    with engine.begin() as c:
+        exp = active_exp(c)
+        cand = rows(c, """SELECT f.flow_id, f.label, p.pred_id
+            FROM predictions p JOIN flows f ON f.flow_id = p.flow_id
+            WHERE p.exp_id=:e AND f.label IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM review_labels r WHERE r.flow_id = f.flow_id)
+            ORDER BY f.ts, f.flow_id""", e=exp)
+        atk_pos = [i for i, r in enumerate(cand) if r["label"] != "Normal"]
+        if len(atk_pos) < 5:
+            raise HTTPException(400, "Not enough scored attack flows yet. Stream the replay first.")
+        cut = atk_pos[min(len(atk_pos) - 1, max(1, int(len(atk_pos) * window)))]
+        pool = cand[:cut + 1]
+        atk = [r for r in pool if r["label"] != "Normal"]
+        nor = [r for r in pool if r["label"] == "Normal"]
+        rnd = random.Random(42)
+        pa = rnd.sample(atk, min(n // 2, len(atk)))
+        pn = rnd.sample(nor, min(n // 2, len(nor)))
+        recs = [{"f": r["flow_id"], "l": "attack" if r["label"] != "Normal" else "normal", "p": r["pred_id"]} for r in pa + pn]
+        if recs:
+            c.execute(text("INSERT INTO review_labels (flow_id, label, source, pred_id) VALUES (:f, :l, 'simulated', :p) "
+                           "ON DUPLICATE KEY UPDATE label=VALUES(label), source=VALUES(source), pred_id=VALUES(pred_id)"), recs)
+    return {"added_attack": len(pa), "added_normal": len(pn), "pool_attack": len(atk), "pool_normal": len(nor)}
+
+
+@app.post("/api/review/clear")
+def review_clear():
+    with engine.begin() as c:
+        c.execute(text("DELETE FROM review_labels"))
+    return {"ok": True}
+
+
+def run_cand_job(cmd, run_dir):
+    try:
+        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+        with open(os.path.join(run_dir, "log.txt"), "w", encoding="utf-8") as lf:
+            rc = subprocess.call(cmd, cwd=TRAIN_DIR, stdout=lf, stderr=subprocess.STDOUT, env=env)
+        if rc != 0:
+            job["error"] = "Candidate build failed (exit code %s). See the log." % rc
+    except Exception as e:
+        job["error"] = str(e)[:200]
+    job["running"] = False
+    job["done"] = True
+
+
+@app.post("/api/review/build")
+def review_build(cfg: dict):
+    if job["running"] or swap["busy"]:
+        raise HTTPException(409, "Another operation is running")
+    train = cfg.get("train")
+    if train not in scan(DATA_TRAIN):
+        raise HTTPException(400, "Choose the IDS2025 file (used to rebuild the old-traffic validation data)")
+    try:
+        tol_fa, tol_recall = float(cfg.get("tol_fa", 1)), float(cfg.get("tol_recall", 1))
+        min_gain, tol_net = float(cfg.get("min_gain", 5)), float(cfg.get("tol_net_fa", 1))
+    except Exception:
+        raise HTTPException(400, "Numbers expected")
+    if not all(0 <= v <= 100 for v in (tol_fa, tol_recall, min_gain, tol_net)):
+        raise HTTPException(400, "Value out of range")
+    with engine.connect() as c:
+        rc_ = review_counts(c)
+    if rc_["attack"] < REVIEW_MIN_PER_CLASS or rc_["normal"] < REVIEW_MIN_PER_CLASS:
+        raise HTTPException(400, "Need at least %d confirmed attack and %d confirmed normal flows (have %d and %d)"
+                            % (REVIEW_MIN_PER_CLASS, REVIEW_MIN_PER_CLASS, rc_["attack"], rc_["normal"]))
+    if not os.path.isfile(os.path.join(TRAIN_DIR, "models_noDoS", "features.json")):
+        raise HTTPException(400, "Baseline package models_noDoS not found. Run the baseline experiment first.")
+    sim["running"] = False
+    run_id = "cand_" + time.strftime("%Y%m%d_%H%M%S")
+    run_dir = os.path.join(RUNS_DIR, run_id)
+    os.makedirs(run_dir)
+    version = "v_rev_" + time.strftime("%m%d_%H%M%S")
+    cmd = [sys.executable, "-u", os.path.join(TRAIN_DIR, "build_candidate.py"), "--ids2025", os.path.join(DATA_TRAIN, train),
+           "--pkg", "models_noDoS", "--db", DB_URL, "--registry", REGISTRY, "--live", ORIGINAL_BUNDLE, "--version", version,
+           "--tol-fa", str(tol_fa), "--tol-recall", str(tol_recall), "--tol-net-fa", str(tol_net), "--min-gain", str(min_gain),
+           "--min-per-class", str(REVIEW_MIN_PER_CLASS)]
+    job.update(running=True, run_id=run_id, done=False, error="", exp_id=None)
+    threading.Thread(target=run_cand_job, args=(cmd, run_dir), daemon=True).start()
+    return {"run_id": run_id, "version": version}
+
+
+@app.get("/api/models/compare")
+def models_compare():
+    with engine.connect() as c:
+        return rows(c, """SELECT JSON_UNQUOTE(JSON_EXTRACT(e.params,'$.model_version')) AS version, p.exp_id,
+                f.label AS cls, COUNT(*) AS flows, ROUND(100*AVG(p.final_verdict <> 'normal'),1) AS flagged
+            FROM predictions p JOIN flows f ON f.flow_id = p.flow_id JOIN experiments e ON e.exp_id = p.exp_id
+            LEFT JOIN review_labels r ON r.flow_id = f.flow_id
+            WHERE f.split = 'dos_day' AND f.ts >= '2018-02-15 09:39:30' AND e.model LIKE 'Hybrid%' AND r.flow_id IS NULL
+            GROUP BY p.exp_id, version, f.label ORDER BY p.exp_id, f.label""")
+
+
+@app.get("/review")
+def review_page():
+    return FileResponse(os.path.join(HERE, "review.html"))

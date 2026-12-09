@@ -1,0 +1,114 @@
+{
+ "run_id": "benchmark_20261202_185717",
+ "title": "Throughput, latency and resource use",
+ "created": "2026-12-02 18:57",
+ "source": "Measured with benchmark.py on one laptop",
+ "config": {
+  "models": [
+   "Live model API (Random Forest + XGBoost + autoencoder)"
+  ],
+  "test": [
+   "IDS2025 test flows replayed from MySQL",
+   "20 seconds per stream rate"
+  ]
+ },
+ "takeaways": [
+  "Single-flow latency through the model API (no database writes): 82 ms median, 91 ms at the 95th percentile.",
+  "Target 10 flows/s: scored 10.0 flows/s end to end (scoring plus database writes). A call took 115 ms at the median and 129 ms at the 95th percentile, and finished within one second in 100% of cycles.",
+  "Target 50 flows/s: scored 50.0 flows/s end to end (scoring plus database writes). A call took 174 ms at the median and 206 ms at the 95th percentile, and finished within one second in 100% of cycles.",
+  "Target 100 flows/s: scored 99.9 flows/s end to end (scoring plus database writes). A call took 305 ms at the median and 349 ms at the 95th percentile, and finished within one second in 100% of cycles.",
+  "Limits: one laptop, with the model API, MySQL and the load generator sharing its CPU and memory. Flows are replayed from the database, not captured live. The monitor page refreshes once per second, so display lag is bounded by that interval, but it was not measured separately. Each setting was run once."
+ ],
+ "benchmark": {
+  "sub": "Measured on 16 logical cores and 14.9 GB RAM (Windows-11-10.0.26200-SP0). The model API, MySQL and the load generator all run on this machine.",
+  "latency": [
+   {
+    "batch": 1,
+    "p50": 81.7,
+    "p95": 91.4,
+    "mean": 83.6,
+    "per_flow": 83.62,
+    "throughput": 12.0
+   },
+   {
+    "batch": 10,
+    "p50": 102.6,
+    "p95": 108.9,
+    "mean": 101.4,
+    "per_flow": 10.14,
+    "throughput": 98.6
+   },
+   {
+    "batch": 50,
+    "p50": 109.7,
+    "p95": 127.6,
+    "mean": 113.2,
+    "per_flow": 2.26,
+    "throughput": 441.6
+   },
+   {
+    "batch": 100,
+    "p50": 115.8,
+    "p95": 122.1,
+    "mean": 114.4,
+    "per_flow": 1.14,
+    "throughput": 874.0
+   },
+   {
+    "batch": 200,
+    "p50": 129.8,
+    "p95": 135.8,
+    "mean": 130.5,
+    "per_flow": 0.65,
+    "throughput": 1533.0
+   }
+  ],
+  "pipeline": [
+   {
+    "rate": 10,
+    "achieved": 10.0,
+    "scored": 200,
+    "p50": 115.0,
+    "p95": 129.0,
+    "max": 132.0,
+    "kept_up": 100,
+    "cpu_mean": 170,
+    "cpu_max": 265,
+    "sys_cpu": 14,
+    "mem_mb": 465
+   },
+   {
+    "rate": 50,
+    "achieved": 50.0,
+    "scored": 1000,
+    "p50": 174.0,
+    "p95": 206.0,
+    "max": 219.0,
+    "kept_up": 100,
+    "cpu_mean": 164,
+    "cpu_max": 178,
+    "sys_cpu": 14,
+    "mem_mb": 465
+   },
+   {
+    "rate": 100,
+    "achieved": 99.9,
+    "scored": 2000,
+    "p50": 305.0,
+    "p95": 349.0,
+    "max": 356.0,
+    "kept_up": 100,
+    "cpu_mean": 162,
+    "cpu_max": 178,
+    "sys_cpu": 14,
+    "mem_mb": 465
+   }
+  ],
+  "env": {
+   "cpu": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+   "logical_cores": 16,
+   "ram_gb": 14.9,
+   "os": "Windows-11-10.0.26200-SP0"
+  }
+ }
+}
