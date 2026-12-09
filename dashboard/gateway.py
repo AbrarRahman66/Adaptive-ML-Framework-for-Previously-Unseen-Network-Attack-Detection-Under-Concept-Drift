@@ -89,6 +89,14 @@ def snapshot():
             LEFT JOIN flows f ON f.flow_id = p.flow_id
             LEFT JOIN alerts a ON a.pred_id = p.pred_id
             WHERE p.exp_id=:e ORDER BY p.pred_id DESC LIMIT 30""", e=exp)
+        live_total = c.execute(text("""SELECT COUNT(*) FROM predictions p
+            JOIN flows f ON f.flow_id=p.flow_id
+            WHERE p.exp_id=:e AND f.dataset_id IS NULL AND f.label IS NULL"""), {"e": exp}).scalar() or 0
+        live_recent = rows(c, """SELECT p.pred_id, p.flow_id, p.predicted_label, p.final_verdict,
+                p.confidence, f.ts
+            FROM predictions p JOIN flows f ON f.flow_id=p.flow_id
+            WHERE p.exp_id=:e AND f.dataset_id IS NULL AND f.label IS NULL
+            ORDER BY p.pred_id DESC LIMIT 20""", e=exp)
         alerts = rows(c, """SELECT a.alert_id, a.severity, a.status, p.predicted_label, p.confidence,
                 f.label AS true_label
             FROM alerts a
@@ -102,7 +110,8 @@ def snapshot():
     series.reverse()
     return {"exp": exp,
             "kpi": {"total": sum(mix.values()), "mix": mix, "open_alerts": open_alerts, "drift_total": drift_total},
-            "recent": recent, "alerts": alerts, "drift": drift, "series": series}
+            "recent": recent, "live": {"total": int(live_total), "recent": live_recent},
+            "alerts": alerts, "drift": drift, "series": series}
 
 
 @app.get("/api/stream")

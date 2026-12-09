@@ -64,8 +64,8 @@ tr:last-child td{border-bottom:none}
   <span class="muted" id="expinfo"></span>
   <div class="spacer"></div>
   <div class="controls">
-    <label>Rate <input type="range" id="rate" min="1" max="100" value="10"> <b id="rateval">10</b> flows/s</label>
-    <button class="primary" id="go" onclick="toggleSim()">Start stream</button>
+    <label>Replay rate <input type="range" id="rate" min="1" max="100" value="10"> <b id="rateval">10</b> flows/s</label>
+    <button class="primary" id="go" onclick="toggleSim()">Replay stored test flows</button>
     <button class="ghost" onclick="resetDemo()">Reset demo data</button>
   </div>
 </header>
@@ -73,12 +73,16 @@ tr:last-child td{border-bottom:none}
   <div id="banner"></div>
   <section class="kpis">
     <div class="kpi"><span>Flows analysed</span><b id="k-total">0</b></div>
+    <div class="kpi"><span>Live flows received</span><b id="k-live">0</b></div>
+    <div class="kpi"><span>Benign flows</span><b id="k-benign">0</b></div>
     <div class="kpi"><span>Known attacks</span><b id="k-attack" style="color:var(--bad)">0</b></div>
     <div class="kpi"><span>Unseen anomalies</span><b id="k-odd" style="color:var(--odd)">0</b></div>
     <div class="kpi"><span>Open alerts</span><b id="k-alerts" style="color:var(--warn)">0</b></div>
     <div class="kpi"><span>Throughput</span><b id="k-rate">0</b></div>
     <div class="kpi"><span>Drift events</span><b id="k-drift">0</b></div>
   </section>
+
+  <section class="card"><h2>Live flow predictions <small id="liveinfo">Waiting for live flows</small></h2><div class="scroll"><table><thead><tr><th>Prediction</th><th>Flow</th><th>Time</th><th>Predicted class</th><th>Verdict</th><th>Confidence</th></tr></thead><tbody id="live-recent"></tbody></table></div></section>
 
   <section class="grid g-2-1">
     <div class="card"><h2>Reconstruction error <small>last 120 flows; higher means stranger traffic</small></h2><div class="chart"><canvas id="errChart"></canvas></div></div>
@@ -122,6 +126,8 @@ function showBanner(m) { const b = $('banner'); b.style.display = m ? 'block' : 
 function render(s) {
   const k = s.kpi, mix = k.mix || {};
   $('k-total').textContent = k.total.toLocaleString();
+  $('k-live').textContent = ((s.live && s.live.total) || 0).toLocaleString();
+  $('k-benign').textContent = (mix.benign || 0).toLocaleString();
   $('k-attack').textContent = (mix.attack || 0).toLocaleString();
   $('k-odd').textContent = (mix.unseen_anomaly || 0).toLocaleString();
   $('k-alerts').textContent = (k.open_alerts || 0).toLocaleString();
@@ -146,16 +152,24 @@ function render(s) {
     '<tr><td>' + esc(d.event_id) + '</td><td>' + esc(d.detected_at) + '</td><td>' + esc(d.detector) + '</td><td>' + num(d.score) + '</td></tr>').join('')
     : '<tr><td colspan="4" class="empty">No drift detected yet.</td></tr>';
 
+  const liveRows = (s.live && s.live.recent) || [];
+  $('liveinfo').textContent = liveRows.length ? 'Most recent ' + liveRows.length + ' database-backed live predictions' : 'No live flows stored yet';
+  $('live-recent').innerHTML = liveRows.length ? liveRows.map(r =>
+    '<tr><td>' + esc(r.pred_id) + '</td><td>' + esc(r.flow_id) + '</td><td>' + esc(r.ts || '-') +
+    '</td><td>' + badge(r.predicted_label) + '</td><td>' + esc(r.final_verdict || '-') +
+    '</td><td>' + pct(r.confidence) + '</td></tr>').join('') :
+    '<tr><td colspan="6" class="empty">No live predictions yet. Start capture and run the CSV sender; stored test replay is separate.</td></tr>'
+
   $('recent').innerHTML = s.recent.length ? s.recent.map(r =>
     '<tr><td>' + esc(r.pred_id) + '</td><td>' + esc(r.flow_id) + '</td><td>' + badge(r.predicted_label) +
     '</td><td class="muted">' + esc(r.final_verdict || '-') + '</td><td>' + pct(r.confidence) + '</td><td>' + num(r.rf_prob_attack, 2) +
     '</td><td>' + num(r.xgb_prob_attack, 2) + '</td><td>' + num(r.recon_error) + '</td><td>' + esc(r.true_label || '-') +
     '</td><td>' + (r.severity ? sev(r.severity) + ' <span class="muted">' + esc(r.status) + '</span>' : '<span class="muted">-</span>') + '</td></tr>').join('')
-    : '<tr><td colspan="10" class="empty">No predictions yet. Press Start stream.</td></tr>';
+    : '<tr><td colspan="10" class="empty">No predictions yet. Live predictions appear after the sender posts flows.</td></tr>';
 
   running = !!(s.sim && s.sim.running);
   const g = $('go');
-  g.textContent = running ? 'Stop stream' : 'Start stream';
+  g.textContent = running ? 'Stop replay' : 'Replay stored test flows';
   g.className = running ? 'stop' : 'primary';
   showBanner(s.sim && s.sim.last_error ? s.sim.last_error : '');
 }
@@ -173,7 +187,7 @@ async function resetDemo() {
 }
 
 const es = new EventSource('/api/stream');
-es.onopen = () => { $('pill').textContent = 'Live'; $('pill').className = 'pill live'; };
+es.onopen = () => { $('pill').textContent = 'Dashboard connected'; $('pill').className = 'pill live'; };
 es.onerror = () => { $('pill').textContent = 'Reconnecting...'; $('pill').className = 'pill off'; };
 es.onmessage = e => {
   const s = JSON.parse(e.data);

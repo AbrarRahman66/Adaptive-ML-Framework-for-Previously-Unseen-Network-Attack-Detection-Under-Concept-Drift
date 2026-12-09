@@ -55,15 +55,19 @@ while True:
 
     try:
         with open(CSV_PATH, newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
-            if not reader.fieldnames:
+            header_line = f.readline()
+            if not header_line:
                 time.sleep(POLL_SECONDS)
                 continue
 
-            # Start at the current end so old file rows are not resent.
-            f.seek(0, os.SEEK_END)
+            fieldnames = next(csv.reader([header_line]))
+            if not fieldnames:
+                time.sleep(POLL_SECONDS)
+                continue
+
+            # The file is positioned just after the header.
             position = f.tell()
-            print("Watching new rows in", CSV_PATH)
+            print("Reading existing and new rows in", CSV_PATH)
 
             while True:
                 f.seek(position)
@@ -79,23 +83,35 @@ while True:
 
                 position = f.tell()
                 values = next(csv.reader([line]))
-                if len(values) != len(reader.fieldnames):
+                if len(values) != len(fieldnames):
                     continue
 
                 raw = {
                     k.strip(): v
-                    for k, v in zip(reader.fieldnames, values)
+                    for k, v in zip(fieldnames, values)
                 }
+                raw_lookup = {norm_name(k): k for k in raw}
                 features = {}
+
                 for model_name, capture_name in mapping.items():
                     target_name = api_feature_lookup.get(norm_name(model_name))
-                    if target_name and capture_name in raw:
-                        features[target_name] = as_number(raw[capture_name])
+                    capture_key = norm_name(capture_name)
+
+                    # The mapping calls this CWE; Python CICFlowMeter writes cwr_flag_count.
+                    if capture_key == "cweflagcount":
+                        capture_key = "cwrflagcount"
+
+                    actual_capture_name = raw_lookup.get(capture_key)
+                    if target_name and actual_capture_name:
+                        features[target_name] = as_number(raw[actual_capture_name])
 
                 if features:
                     buffer.append(features)
+                    if len(buffer) % 5 == 0:
+                        print(f"Buffered {len(buffer)}/{BATCH_SIZE} flows", flush=True)
 
                 if len(buffer) >= BATCH_SIZE:
+                    print(f"Sending batch of {len(buffer)} flows to the model...", flush=True)
                     send(buffer)
                     buffer.clear()
 
