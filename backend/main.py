@@ -27,7 +27,25 @@ from sqlalchemy import create_engine, text
 from live_features import load_capture_mapping, map_capture_features
 
 log = logging.getLogger("ids")
-MODEL_DIR = os.getenv("MODEL_DIR", "IDS_Project")
+def resolve_model_dir():
+    explicit = os.getenv("MODEL_DIR")
+    if explicit:
+        return os.path.abspath(explicit)
+    project_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "IDS_Project")
+    active_file = os.path.join(os.path.dirname(os.path.dirname(project_dir)), "registry", "active.json")
+    try:
+        with open(active_file, encoding="utf-8") as f:
+            active_version = json.load(f).get("version")
+        candidates = [os.path.join(os.path.dirname(active_file), active_version),
+                     os.path.join(project_dir, "model_versions", active_version)]
+        for candidate in candidates:
+            if os.path.isdir(candidate):
+                return candidate
+    except (OSError, ValueError, TypeError):
+        pass
+    return project_dir
+
+MODEL_DIR = resolve_model_dir()
 DATABASE_URL = os.getenv("DATABASE_URL")
 AUTO_MIGRATE = os.getenv("AUTO_MIGRATE", "1") == "1"
 MAX_MISSING_FRACTION = 0.5
@@ -35,6 +53,7 @@ DRIFT_WARMUP = int(os.getenv("DRIFT_WARMUP_FLOWS", "100"))
 DRIFT_CONFIRMATION_WINDOW = int(os.getenv("DRIFT_CONFIRMATION_WINDOW", "100"))
 DRIFT_COOLDOWN = int(os.getenv("DRIFT_COOLDOWN_FLOWS", "250"))
 EXPERIMENT_NAME = "Hybrid RF+XGB+AE"          # value written to experiments.model
+OPEN_SET_POLICY = "confidence_only_v2"
 LABEL_ATTACK, LABEL_BENIGN, LABEL_UNSEEN = "attack", "benign", "unseen_anomaly"
 
 S = {}                                         # everything loaded at startup
@@ -58,13 +77,12 @@ def jsonable(v):
 
 
 def to_model_names(d: dict) -> dict:
-    """Accept both naming styles: 'Flow Bytess' (model) and 'Flow_Bytess' (database JSON)."""
+    """Accept spaces, underscores, and normalized names from capture/CSV sources."""
     out = {}
     for k, v in d.items():
-        if k in S["feature_set"]:
-            out[k] = v
-        elif k in S["alias"]:
-            out[S["alias"][k]] = v
+        target = S.get("feature_lookup", {}).get("".join(ch.lower() for ch in str(k) if ch.isalnum()))
+        if target:
+            out[target] = v
     return out
 
 
@@ -80,14 +98,17 @@ def db_required():
 
 # ------------------------------------------------------------------ startup
 def ensure_experiment(engine) -> int:
-    params = {"model_version": S["version"], "threshold_name": S["threshold_name"],
-              "threshold": S["threshold"], "n_features": len(S["features"]),
+    params = {"model_version": S["version"], "task": S.get("task", "binary"),
+              "known_classes": S.get("known_classes", []), "threshold_name": S["threshold_name"],
+              "threshold": S["threshold"], "open_set_policy": OPEN_SET_POLICY,
+              "n_features": len(S["features"]),
               "trained_on": S["meta"].get("trained_on"), "components": ["RandomForest", "XGBoost", "Autoencoder"]}
     with engine.begin() as c:
         row = c.execute(text(
             "SELECT exp_id FROM experiments WHERE model=:m "
-            "AND JSON_UNQUOTE(JSON_EXTRACT(params,'$.model_version'))=:v ORDER BY exp_id DESC LIMIT 1"),
-            {"m": EXPERIMENT_NAME, "v": S["version"]}).first()
+            "AND JSON_UNQUOTE(JSON_EXTRACT(params,'$.model_version'))=:v "
+            "AND JSON_UNQUOTE(JSON_EXTRACT(params,'$.open_set_policy'))=:policy ORDER BY exp_id DESC LIMIT 1"),
+            {"m": EXPERIMENT_NAME, "v": S["version"], "policy": OPEN_SET_POLICY}).first()
         if row:
             return int(row[0])
         r = c.execute(text("INSERT INTO experiments (model, params, held_out_attack) VALUES (:m, :p, 'none')"),
@@ -104,36 +125,55 @@ async def lifespan(app: FastAPI):
                 return path
         raise FileNotFoundError("Model artifact missing; checked: " + ", ".join(parts))
 
-    rf_path = first_path(p("models", "random_forest.joblib"), p("rf.joblib"))
-    xgb_json_path = p("models", "xgboost.json")
-    xgb_joblib_path = p("xgb.joblib")
-    imputer_path = first_path(p("preprocessing", "imputer.joblib"), p("imputer.joblib"))
-    scaler_path = first_path(p("preprocessing", "scaler.joblib"), p("scaler.joblib"))
-    ae_path = first_path(p("models", "autoencoder.keras"), p("autoencoder.keras"))
-    feature_path = first_path(p("configuration", "feature_names.json"), p("features.json"))
-    threshold_path = first_path(p("configuration", "thresholds.json"), p("thresholds.json"))
     metadata_path = first_path(p("configuration", "model_metadata.json"), p("metadata.json"))
-
-    S["rf"] = joblib.load(rf_path)
-    if os.path.isfile(xgb_json_path):
+    S["meta"] = json.load(open(metadata_path, encoding="utf-8"))
+    S["task"] = S["meta"].get("task", "binary")
+    if S["task"] == "multiclass_open_set":
+        S["rf"] = joblib.load(first_path(p("rf_pipeline.joblib")))
         S["xgb"] = xgb.XGBClassifier()
-        S["xgb"].load_model(xgb_json_path)
+        S["xgb"].load_model(first_path(p("xgb_model.json")))
+        S["xgb_encoder"] = joblib.load(first_path(p("xgb_label_encoder.joblib")))
+        S["ae"] = tf.keras.models.load_model(first_path(p("autoencoder.keras")))
+        S["ae_preprocessing"] = joblib.load(first_path(p("autoencoder_preprocessing.joblib")))
+        S["features"] = list(S["meta"]["features"])
+        S["known_classes"] = list(S["meta"]["known_classes"])
+        S["threshold_name"] = "known_validation_p05"
+        S["threshold"] = float(S["meta"]["unknown_threshold"])
+        S["thresholds"] = {"known_validation_p05": S["threshold"],
+                            "autoencoder": float(S["ae_preprocessing"]["threshold"])}
+        S["drift_score_threshold"] = float(S["ae_preprocessing"]["threshold"])
     else:
-        S["xgb"] = joblib.load(xgb_joblib_path)
-    S["ae"] = tf.keras.models.load_model(ae_path)
-    S["imputer"] = joblib.load(imputer_path)
-    S["scaler"] = joblib.load(scaler_path)
-    S["features"] = json.load(open(feature_path, encoding="utf-8"))
+        rf_path = first_path(p("models", "random_forest.joblib"), p("rf.joblib"))
+        xgb_json_path = p("models", "xgboost.json")
+        xgb_joblib_path = p("xgb.joblib")
+        imputer_path = first_path(p("preprocessing", "imputer.joblib"), p("imputer.joblib"))
+        scaler_path = first_path(p("preprocessing", "scaler.joblib"), p("scaler.joblib"))
+        ae_path = first_path(p("models", "autoencoder.keras"), p("autoencoder.keras"))
+        feature_path = first_path(p("configuration", "feature_names.json"), p("features.json"))
+        threshold_path = first_path(p("configuration", "thresholds.json"), p("thresholds.json"))
+        S["rf"] = joblib.load(rf_path)
+        if os.path.isfile(xgb_json_path):
+            S["xgb"] = xgb.XGBClassifier()
+            S["xgb"].load_model(xgb_json_path)
+        else:
+            S["xgb"] = joblib.load(xgb_joblib_path)
+        S["ae"] = tf.keras.models.load_model(ae_path)
+        S["imputer"] = joblib.load(imputer_path)
+        S["scaler"] = joblib.load(scaler_path)
+        S["features"] = json.load(open(feature_path, encoding="utf-8"))
+        th = json.load(open(threshold_path, encoding="utf-8"))
+        S["thresholds"] = {k: v for k, v in th.items() if k.startswith("threshold_")}
+        S["threshold_name"] = th["selected_threshold"]
+        S["threshold"] = th[S["threshold_name"]]
+        S["drift_score_threshold"] = float(S["threshold"])
+        S["known_classes"] = ["Normal", "Attack"]
     S["feature_set"] = set(S["features"])
     S["alias"] = {f.replace(" ", "_"): f for f in S["features"]}
+    S["feature_lookup"] = {"".join(ch.lower() for ch in str(f) if ch.isalnum()): f for f in S["features"]}
     S["capture_mapping"] = load_capture_mapping(MODEL_DIR)
-
-    th = json.load(open(threshold_path, encoding="utf-8"))
-    S["thresholds"] = {k: v for k, v in th.items() if k.startswith("threshold_")}
-    S["threshold_name"] = th["selected_threshold"]
-    S["threshold"] = th[S["threshold_name"]]
-    S["meta"] = json.load(open(metadata_path, encoding="utf-8"))
     S["version"] = str(S["meta"]["model_version"])
+    global EXPERIMENT_NAME
+    EXPERIMENT_NAME = "Multiclass RF+XGB+AE" if S["task"] == "multiclass_open_set" else "Hybrid RF+XGB+AE"
 
     try:
         from river.drift import ADWIN, PageHinkley
@@ -170,11 +210,11 @@ async def lifespan(app: FastAPI):
         try:
             with S["engine"].begin() as c:
                 c.execute(text("UPDATE adaptation_events SET decision='deployed' "
-                               "WHERE candidate_version=:v AND decision='approved'"),
+                               "WHERE candidate_version=:v AND decision IN ('approved','promoted')"),
                           {"v": S["version"]})
         except Exception:
             log.debug("Adaptation history table not available yet", exc_info=True)
-    log.info("Models loaded (v%s). DB: %s, exp_id: %s", S["version"], bool(S["engine"]), S["exp_id"])
+    log.info("Models loaded (v%s, %s). DB: %s, exp_id: %s", S["version"], S["task"], bool(S["engine"]), S["exp_id"])
     yield
 
 
@@ -207,6 +247,8 @@ def verdict(rf_pred: int, xgb_pred: int, anomaly: bool) -> str:
 
 
 def run_models(rows: list[dict]) -> list[dict]:
+    if S.get("task") == "multiclass_open_set":
+        return run_multiclass(rows)
     df = clean(pd.DataFrame([to_model_names(r) for r in rows]))
     Xi = pd.DataFrame(S["imputer"].transform(df), columns=S["features"])
     Xs = S["scaler"].transform(Xi)
@@ -226,6 +268,8 @@ def run_models(rows: list[dict]) -> list[dict]:
         else:
             label, conf = LABEL_BENIGN, 1.0 - avg_att
         out.append({
+            "predicted_class": "Attack" if v == "known_attack" else "Normal" if v == "normal" else "Unknown/Suspicious",
+            "class_probabilities": None,
             "rf_pred": int(rf_pred[i]), "rf_prob_attack": float(rf_prob[i]),
             "xgb_pred": int(xg_pred[i]), "xgb_prob_attack": float(xg_prob[i]),
             "recon_error": float(err[i]), "anomaly_flag": anomaly,
@@ -236,14 +280,66 @@ def run_models(rows: list[dict]) -> list[dict]:
     return out
 
 
+def run_multiclass(rows: list[dict]) -> list[dict]:
+    """Named known-class prediction with confidence and benign-only anomaly rejection."""
+    df = clean(pd.DataFrame([to_model_names(r) for r in rows]))
+    rf_prob = S["rf"].predict_proba(df)
+    rf_classes = [str(v) for v in S["rf"].named_steps["model"].classes_]
+    xgb_features = S["rf"].named_steps["preprocess"].transform(df)
+    xgb_prob = S["xgb"].predict_proba(xgb_features)
+    xgb_classes = [str(v) for v in S["xgb_encoder"].classes_]
+    classes = list(S["known_classes"])
+    rix, xix = {v: i for i, v in enumerate(rf_classes)}, {v: i for i, v in enumerate(xgb_classes)}
+    if any(c not in rix or c not in xix for c in classes):
+        raise RuntimeError("Model class lists do not agree; rebuild the multiclass bundle.")
+    probs = np.column_stack([(rf_prob[:, rix[c]] + xgb_prob[:, xix[c]]) / 2 for c in classes])
+    prep = S["ae_preprocessing"]
+    ae_features = list(prep["feature_names"])
+    ae_x = df.reindex(columns=ae_features).to_numpy(dtype=float)
+    missing = ~np.isfinite(ae_x)
+    medians = np.asarray(prep["medians"], dtype=float)
+    if missing.any():
+        ae_x[missing] = np.take(medians, np.where(missing)[1])
+    ae_z = np.clip(prep["scaler"].transform(ae_x), -10, 10).astype("float32")
+    errors = np.mean((ae_z - S["ae"](ae_z, training=False).numpy()) ** 2, axis=1)
+    confidence = probs.max(axis=1)
+    guesses = probs.argmax(axis=1)
+    ae_threshold = float(prep["threshold"])
+    conf_threshold = float(S["threshold"])
+    output = []
+    for i, j in enumerate(guesses):
+        guessed = classes[int(j)]
+        anomaly = bool(errors[i] > ae_threshold)
+        # Reconstruction error is an independent anomaly/drift signal; by itself it does not prove an unseen attack.
+        # Reject as unknown only when the known-class ensemble is below its calibrated confidence cutoff.
+        rejected = bool(confidence[i] < conf_threshold)
+        verdict_ = "possible_unseen_attack" if rejected else ("normal" if guessed.lower() in {"normal", "benign"} else "known_attack")
+        rf_attack = float(1.0 - rf_prob[i, rix["Normal"]]) if "Normal" in rix else float(1.0 - rf_prob[i, int(np.argmax(rf_prob[i]))])
+        xgb_attack = float(1.0 - xgb_prob[i, xix["Normal"]]) if "Normal" in xix else float(1.0 - xgb_prob[i, int(np.argmax(xgb_prob[i]))])
+        output.append({
+            "predicted_class": guessed,
+            "class_probabilities": {c: float(probs[i, k]) for k, c in enumerate(classes)},
+            "predicted_label": "Unknown/Suspicious" if rejected else guessed,
+            "confidence": round(float(confidence[i]), 4),
+            "rf_pred": None, "rf_prob_attack": rf_attack,
+            "xgb_pred": None, "xgb_prob_attack": xgb_attack,
+            "recon_error": float(errors[i]), "anomaly_flag": anomaly,
+            "threshold_name": S["threshold_name"], "threshold": conf_threshold,
+            "final_verdict": verdict_, "model_version": S["version"], "top_class": guessed,
+        })
+    return output
+
+
 # ------------------------------------------------------------------ database writes
 def write_prediction(c, flow_id: int, r: dict) -> dict:
     """Insert one row into predictions (+ alerts for attacks / unseen anomalies). Returns the new ids."""
     res = c.execute(text(
-        "INSERT INTO predictions (exp_id, flow_id, predicted_label, confidence, rf_pred, rf_prob_attack, "
+        "INSERT INTO predictions (exp_id, flow_id, predicted_label, predicted_class, class_probabilities, confidence, rf_pred, rf_prob_attack, "
         "xgb_pred, xgb_prob_attack, recon_error, anomaly_flag, final_verdict, model_version) VALUES "
-        "(:e, :f, :l, :c, :rp, :rpp, :xp, :xpp, :re, :a, :v, :mv)"),
-        {"e": S["exp_id"], "f": flow_id, "l": r["predicted_label"], "c": r["confidence"],
+        "(:e, :f, :l, :pc, :cp, :c, :rp, :rpp, :xp, :xpp, :re, :a, :v, :mv)"),
+        {"e": S["exp_id"], "f": flow_id, "l": r["predicted_label"], "pc": r.get("predicted_class"),
+         "cp": json.dumps(r.get("class_probabilities")) if r.get("class_probabilities") else None,
+         "c": r["confidence"],
          "rp": r["rf_pred"], "rpp": r["rf_prob_attack"], "xp": r["xgb_pred"], "xpp": r["xgb_prob_attack"],
          "re": r["recon_error"], "a": int(r["anomaly_flag"]), "v": r["final_verdict"],
          "mv": S["version"]})
@@ -257,7 +353,7 @@ def write_prediction(c, flow_id: int, r: dict) -> dict:
 
 def update_drift(err: float):
     """Monitor live-flow reconstruction scores and confirm only paired detector alarms."""
-    threshold = max(float(S["threshold"]), 1e-12)
+    threshold = max(float(S.get("drift_score_threshold", S["threshold"])), 1e-12)
     score = float(err / (err + threshold))
     event = None
 
@@ -335,6 +431,8 @@ def health():
     return {
         "status": "ok",
         "model_version": S.get("version"),
+        "task": S.get("task", "binary"),
+        "known_classes": S.get("known_classes", []),
         "n_features": len(S.get("features", [])),
         "threshold": S.get("threshold_name"),
         "database": S.get("engine") is not None,
@@ -346,7 +444,8 @@ def health():
 @app.get("/features")
 def features():
     return {"feature_names": S["features"], "thresholds": S["thresholds"], "selected": S["threshold_name"],
-            "note": "Names with spaces or underscores are both accepted."}
+            "task": S.get("task", "binary"),
+            "note": "Feature names are matched after removing punctuation and spaces."}
 
 
 @app.post("/predict")
@@ -414,7 +513,7 @@ def recent(limit: int = Query(50, ge=1, le=500), all_experiments: bool = False):
     cond = "" if all_experiments else "WHERE p.exp_id = :e"
     with S["engine"].connect() as c:
         rows = c.execute(text(
-            "SELECT p.pred_id, p.exp_id, p.flow_id, p.predicted_label, p.confidence, p.final_verdict, "
+            "SELECT p.pred_id, p.exp_id, p.flow_id, p.predicted_label, p.predicted_class, p.class_probabilities, p.confidence, p.final_verdict, "
             "p.rf_prob_attack, p.xgb_prob_attack, p.recon_error, p.anomaly_flag, p.created_at, "
             "a.alert_id, a.severity, a.status FROM predictions p "
             f"LEFT JOIN alerts a ON a.pred_id = p.pred_id {cond} ORDER BY p.pred_id DESC LIMIT :l"),
@@ -428,7 +527,7 @@ def alerts_recent(limit: int = Query(50, ge=1, le=500), status: str | None = Non
     cond = "WHERE a.status = :s" if status else ""
     with S["engine"].connect() as c:
         rows = c.execute(text(
-            "SELECT a.alert_id, a.severity, a.status, p.pred_id, p.flow_id, p.predicted_label, "
+            "SELECT a.alert_id, a.severity, a.status, p.pred_id, p.flow_id, p.predicted_label, p.predicted_class, p.class_probabilities, "
             "p.confidence, p.final_verdict, p.recon_error FROM alerts a "
             f"JOIN predictions p ON p.pred_id = a.pred_id {cond} ORDER BY a.alert_id DESC LIMIT :l"),
             {"s": status, "l": limit}).mappings().all()
@@ -454,5 +553,6 @@ def drift_status():
         "pending_detector_alarms": S.get("drift_pending", {}),
         "warmup_flows": DRIFT_WARMUP,
         "confirmation_window_flows": DRIFT_CONFIRMATION_WINDOW,
+        "score_threshold": S.get("drift_score_threshold"),
         "model_version": S.get("version"),
     }

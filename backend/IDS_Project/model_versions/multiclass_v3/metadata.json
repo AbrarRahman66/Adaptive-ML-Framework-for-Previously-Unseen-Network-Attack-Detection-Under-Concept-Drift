@@ -1,0 +1,83 @@
+{
+  "model_version": "multiclass_v3",
+  "task": "multiclass_open_set",
+  "built": "2026-12-10 07:35:45",
+  "trained_on": [
+    "IDS2025"
+  ],
+  "known_classes": [
+    "Botnet",
+    "Brute Force",
+    "Infiltration",
+    "Normal",
+    "PortScan",
+    "Web Attack"
+  ],
+  "held_out_classes": [
+    "DoS/DDoS"
+  ],
+  "features": [
+    "packetlengthmean",
+    "packetlengthstd",
+    "destinationport",
+    "initwinbytesbackward",
+    "flowbytess",
+    "totallengthofbwdpackets",
+    "subflowfwdbytes",
+    "maxpacketlength",
+    "fwdheaderlength",
+    "bwdpacketss",
+    "avgbwdsegmentsize",
+    "avgfwdsegmentsize",
+    "flowpacketss",
+    "fwdiatmax",
+    "bwdheaderlength",
+    "minsegsizeforward",
+    "initwinbytesforward",
+    "flowiatstd",
+    "fwdiatmin",
+    "totalfwdpackets",
+    "bwdpacketlengthmin",
+    "totalbackwardpackets",
+    "bwdiatmax",
+    "actdatapktfwd",
+    "fwdpacketlengthstd",
+    "flowiatmin",
+    "fwdiatstd",
+    "fwdpacketlengthmin",
+    "bwdiatmin",
+    "bwdpacketlengthstd",
+    "bwdiatstd",
+    "pshflagcount",
+    "protocol",
+    "downupratio",
+    "ackflagcount",
+    "activemax",
+    "synflagcount",
+    "urgflagcount",
+    "idlestd",
+    "activestd",
+    "finflagcount",
+    "eceflagcount"
+  ],
+  "rf_unknown_threshold": 0.9762948237113988,
+  "xgb_unknown_threshold": 0.9762948237113988,
+  "unknown_threshold": 0.9762948237113988,
+  "autoencoder_threshold": 0.17660878598690033,
+  "xgb_classes": [
+    "Botnet",
+    "Brute Force",
+    "Infiltration",
+    "Normal",
+    "PortScan",
+    "Web Attack"
+  ],
+  "versions": {
+    "python": "3.13.17",
+    "sklearn": "1.6.1",
+    "xgboost": "3.4.1",
+    "tensorflow": "2.21.0",
+    "numpy": "2.4.6",
+    "pandas": "2.2.3"
+  }
+}

@@ -145,9 +145,11 @@ df[FEATURES] = df[FEATURES].apply(pd.to_numeric, errors="coerce")
 df[FEATURES] = df[FEATURES].replace([np.inf, -np.inf], np.nan)
 
 # Keep DoS/DDoS out of fitting and retain it for unknown-attack evaluation.
-dos = df[df["Label"] == "DoS/DDoS"].copy()
+if args.exclude not in set(df["Label"].dropna().astype(str)):
+    raise SystemExit(f"Excluded class {args.exclude!r} is not present in the normalized labels.")
+dos = df[df["Label"] == args.exclude].copy()
 known = (
-    df[df["Label"] != "DoS/DDoS"]
+    df[df["Label"] != args.exclude]
     .drop_duplicates(subset=FEATURES + ["Label"])
     .copy()
 )
@@ -274,7 +276,7 @@ json.dump(
     {
         "model_version": "v1",
         "trained_on": sorted(train["Source_Dataset"].dropna().astype(str).unique().tolist()),
-        "excluded_classes": ["DoS/DDoS"],
+        "excluded_classes": [args.exclude],
         "seed": SEED,
         "n_features": len(FEATURES),
         "n_train": len(train),
@@ -304,7 +306,7 @@ val[FEATURES + ["Label"]].to_csv(
     compression="gzip",
 )
 dos[FEATURES + ["Label"]].to_csv(
-    os.path.join(args.out, "held_out_dos.csv.gz"),
+    os.path.join(args.out, "held_out_" + args.exclude.lower().replace("/", "_").replace(" ", "_") + ".csv.gz"),
     index=False,
     compression="gzip",
 )

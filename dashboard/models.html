@@ -33,7 +33,7 @@ tr:last-child td{border-bottom:none}
 .barwrap .bar{height:8px;border-radius:4px;background:#4f46e5}
 </style></head>
 <body>
-<header><h1>Models &amp; Deployment</h1><div class="sp"></div><a href="/">Live monitor</a><a href="/review">Review</a><a href="/review">Review</a><a href="/models">Models</a><a href="/experiments">Experiments</a><a href="/results">Results</a><a href="/database">Database</a></header>
+<header><h1>Models &amp; Deployment</h1><div class="sp"></div><a href="/">Live monitor</a><a href="/review">Review</a><a href="/experiments">Experiments</a><a href="/results">Results</a><a href="/database">Database</a></header>
 <main>
   <div id="banner"></div>
   <section class="card">
@@ -44,11 +44,11 @@ tr:last-child td{border-bottom:none}
     <p id="swapmsg" style="margin:10px 0 0"></p>
     <p id="swaperr" style="margin:4px 0 0;color:#be123c"></p>
     <p style="margin:12px 0 0"><button id="rb" onclick="rollback()" disabled>Roll back</button></p>
-    <p class="muted" style="margin:10px 0 0">Activating a version restarts the model service (about a minute). The stream stops, and the monitor starts fresh counters for the new version. Candidates rejected by the promotion gate cannot be activated.</p>
+    <p class="muted" style="margin:10px 0 0">You can switch between the binary attack detector and multiclass family detector here. Activation restarts the model service, stops capture, and is reversible using Roll back. A multiclass model shows its named classes and labels each flow as a known class, Normal, or Unknown/Suspicious.</p>
   </section>
   <section class="card">
     <h2>Versions</h2>
-    <div class="scroll"><table><thead><tr><th>Version</th><th>Gate</th><th>What it is</th><th>Built</th><th>Features</th><th>Alarm threshold</th><th></th></tr></thead><tbody id="vers"></tbody></table></div>
+    <div class="scroll"><table><thead><tr><th>Version</th><th>Task</th><th>Known classes</th><th>Gate</th><th>What it is</th><th>Built</th><th>Features</th><th>Reject threshold</th><th></th></tr></thead><tbody id="vers"></tbody></table></div>
   </section>
   <section class="card">
     <h2>How each version scored the same flows</h2>
@@ -81,14 +81,14 @@ function render(s, cmp) {
   else if (s.active) { pill.textContent = 'Running'; pill.className = 'pill ok'; }
   else { pill.textContent = 'Model service not reachable'; pill.className = 'pill bad'; }
   $('active').textContent = s.active || '-';
-  $('activeinfo').textContent = s.health ? 'experiment ' + s.health.exp_id + ' | ' + s.health.n_features + ' features | ' + s.health.threshold : '';
+  $('activeinfo').textContent = s.health ? (s.health.task || 'binary') + ' | classes: ' + (s.health.known_classes || []).join(', ') + ' | experiment ' + s.health.exp_id + ' | ' + s.health.n_features + ' features | ' + s.health.threshold : '';
   $('since').textContent = s.since ? 'Last activation from this page: ' + s.since : '';
   $('swapmsg').textContent = busy ? s.swap.message + ' (' + s.swap.elapsed + ' s)' : (s.swap.message || '');
   $('swaperr').textContent = s.swap.error || '';
   const rb = $('rb');
   rb.disabled = busy || !s.previous || s.previous === s.active;
   rb.textContent = s.previous ? 'Roll back to ' + s.previous : 'Roll back (no previous model yet)';
-  $('vers').innerHTML = s.versions.map(v => '<tr><td><b>' + esc(v.version) + '</b></td><td>' + gateChip(v) + '</td><td class="wrap">' +
+  $('vers').innerHTML = s.versions.map(v => '<tr><td><b>' + esc(v.version) + '</b></td><td>' + esc(v.task || 'binary') + '</td><td class="wrap">' + esc((v.classes || []).join(', ')) + '</td><td>' + gateChip(v) + '</td><td class="wrap">' +
     esc(v.notes || v.trained_on || '') + reportHtml(v.report) + '</td><td>' + esc(v.created || '-') + '</td><td>' + esc(v.n_features) + '</td><td>' +
     (v.threshold == null ? '-' : Number(v.threshold).toFixed(4)) + '</td><td>' +
     (v.active ? '<span class="chip good">LIVE</span>' : (v.gate === 'reject' || busy ? '<button disabled>Activate</button>' : '<button class="go" data-v="' + esc(v.version) + '" onclick="activate(this.dataset.v)">Activate</button>')) +

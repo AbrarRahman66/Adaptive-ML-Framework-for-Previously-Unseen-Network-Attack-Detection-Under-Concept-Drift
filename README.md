@@ -1,2 +1,2 @@
 # Adaptive-ML-Framework-for-Previously-Unseen-Network-Attack-Detection-Under-Concept-Drift
-An adaptive ML based Network Intrusion Detection System (NIDS) that can identify both known and previously unseen network attacks while also detecting concept drift. The system will adapt to new attacks and concept drift by itself.
+An adaptive ML-based Network Intrusion Detection System (NIDS) that classifies known attack families, flags suspicious/unseen flows, and monitors score drift. New attack-family updates use analyst-reviewed labels, replay old training examples, and a validation gate; a candidate is activated manually so an unverified alert is never treated as a training label automatically.

@@ -1,0 +1,11 @@
+{
+  "gate": "reject",
+  "checks": [
+    {
+      "check": "Exact duplicate and conflicting feature rows removed before split",
+      "value": 0,
+      "pass": false
+    }
+  ],
+  "summary": "Do not activate this preliminary bundle. Use multiclass_v3, which removes 11,726 duplicate/conflicting feature rows before splitting."
+}

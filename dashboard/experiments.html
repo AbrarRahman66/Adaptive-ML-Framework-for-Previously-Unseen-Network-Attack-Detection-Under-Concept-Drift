@@ -30,7 +30,7 @@ input[type=number]{font:inherit;padding:7px 10px;border:1px solid var(--line);bo
 <main>
   <section class="card">
     <h2>Train and test</h2>
-    <p class="muted">Trains Random Forest, XGBoost and an autoencoder on the chosen file with one attack class left out, then tests on the held-out split, the left-out class and each IDS2018 file. A run takes several minutes and uses a lot of memory, so don't run it during the live stream.</p>
+    <p class="muted">This is an offline benchmark, separate from the active live model. It trains the binary RF + XGBoost + autoencoder baseline from scratch on the selected IDS2025-format file, leaves the selected class out of training, then reports known-traffic and held-out-class flag rates. Optional IDS2018 files are cross-dataset tests. Results are saved under dashboard/runs; this button does not replace the live model. Training runs on this PC in the backend Python environment (it does not use Colab); stop live capture first.</p>
     <label>Training dataset (IDS2025 format)</label><select id="train"></select>
     <label>Leave this attack class out of training</label><select id="excl"></select>
     <label>Test on (IDS2018 files)</label><div class="tests" id="tests"></div>
@@ -38,7 +38,7 @@ input[type=number]{font:inherit;padding:7px 10px;border:1px solid var(--line);bo
   </section>
   <section class="card">
     <h2>Adapt after drift (gated update)</h2>
-    <p class="muted">Takes the baseline model (trained without DoS/DDoS). A simulated analyst confirms flows from the early part of the IDS2018 DoS day, a candidate is trained on them plus a replay of old data, and the promotion gate decides whether to accept it. A second candidate, built from IDS2025 DoS flows, is tested too. About 5 to 10 minutes, and heavy on memory, so stop the live stream first.</p>
+    <p class="muted">Offline adaptation benchmark only; it does not update the live service. It requires the IDS2018 Thursday DoS-day files and a saved baseline package at training/models_noDoS. It uses dataset labels to simulate analyst confirmations, compares updates against old validation traffic, and reports the promotion gate. For analyst-reviewed updates to the live named-class model, use Review &amp; Adapt instead. Stop live capture before running.</p>
     <label>IDS2025 file (used to rebuild the old-traffic test split)</label><select id="atrain"></select>
     <label>Flows the analyst reviews (half attack, half normal)</label>
     <select id="aconf"><option>50</option><option>100</option><option>250</option><option selected>500</option></select>

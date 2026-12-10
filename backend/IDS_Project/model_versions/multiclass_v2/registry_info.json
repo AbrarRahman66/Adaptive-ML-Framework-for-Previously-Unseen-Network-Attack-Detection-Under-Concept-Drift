@@ -1,0 +1,5 @@
+{
+  "created": "2026-12-10",
+  "gate": "reject",
+  "notes": "Superseded by multiclass_v3 after duplicate/conflicting feature rows were removed before the train/validation/test split."
+}

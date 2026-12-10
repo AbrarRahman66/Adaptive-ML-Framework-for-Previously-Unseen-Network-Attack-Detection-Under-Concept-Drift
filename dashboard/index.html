@@ -99,7 +99,7 @@ tr:last-child td{border-bottom:none}
 
   <section class="card"><h2>Model adaptation history <small>candidate gate and deployment status</small></h2><div class="scroll"><table><thead><tr><th>Event</th><th>Old version</th><th>Candidate</th><th>Decision</th><th>Created</th></tr></thead><tbody id="adaptations"></tbody></table></div></section>
 
-  <section class="card"><h2>Recent predictions <small>newest first</small></h2><div class="scroll"><table><thead><tr><th>ID</th><th>Flow</th><th>Verdict</th><th>Detail</th><th>Confidence</th><th>RF</th><th>XGB</th><th>Recon error</th><th>True label</th><th>Model version</th><th>Alert</th></tr></thead><tbody id="recent"></tbody></table></div></section>
+  <section class="card"><h2>Recent predictions <small>newest first</small></h2><div class="scroll"><table><thead><tr><th>ID</th><th>Flow</th><th>Verdict</th><th>Predicted class</th><th>Confidence</th><th>RF attack score</th><th>XGB attack score</th><th>Recon error</th><th>True label</th><th>Model version</th><th>Alert</th></tr></thead><tbody id="recent"></tbody></table></div></section>
 </main>
 
 <script>
@@ -122,8 +122,9 @@ const mixChart = new Chart($('mixChart'), {
 });
 
 function badge(l) {
-  const cls = l === 'attack' ? 'b-bad' : l === 'unseen_anomaly' ? 'b-odd' : 'b-ok';
-  return '<span class="badge ' + cls + '">' + esc(l === 'unseen_anomaly' ? 'unseen anomaly' : l) + '</span>';
+  const s = String(l || '-');
+  const cls = /unknown|unseen|suspicious/i.test(s) ? 'b-odd' : /normal|benign/i.test(s) ? 'b-ok' : 'b-bad';
+  return '<span class="badge ' + cls + '">' + esc(s) + '</span>';
 }
 function sev(s) { return s ? '<span class="badge s-' + esc(s) + '">' + esc(s) + '</span>' : '<span class="muted">-</span>'; }
 function showBanner(m) { const b = $('banner'); b.style.display = m ? 'block' : 'none'; b.textContent = m || ''; }
@@ -153,7 +154,7 @@ function render(s) {
   mixChart.update();
 
   $('alerts').innerHTML = s.alerts.length ? s.alerts.map(a =>
-    '<tr><td>' + esc(a.alert_id) + '</td><td>' + badge(a.predicted_label) + '</td><td>' + sev(a.severity) +
+    '<tr><td>' + esc(a.alert_id) + '</td><td>' + badge(a.predicted_label) + '</td><td>' + badge(a.predicted_class || '-') + '<br>' + sev(a.severity) +
     '</td><td>' + pct(a.confidence) + '</td><td>' + esc(a.true_label || '-') + '</td><td>' +
     '<button class="mini" onclick="quickReview(' + Number(a.flow_id || 0) + ',\'attack\',' + Number(a.alert_id) + ')">Confirm attack</button>' +
     '<button class="mini" onclick="quickReview(' + Number(a.flow_id || 0) + ',\'normal\',' + Number(a.alert_id) + ')">Confirm normal</button>' +
@@ -169,13 +170,13 @@ function render(s) {
   $('liveinfo').textContent = liveRows.length ? 'Most recent ' + liveRows.length + ' database-backed live predictions' : 'No live flows stored yet';
   $('live-recent').innerHTML = liveRows.length ? liveRows.map(r =>
     '<tr><td>' + esc(r.pred_id) + '</td><td>' + esc(r.flow_id) + '</td><td>' + esc(r.ts || '-') +
-    '</td><td>' + badge(r.predicted_label) + '</td><td>' + esc(r.final_verdict || '-') +
+    '</td><td>' + badge(r.predicted_class || r.predicted_label) + '</td><td>' + badge(r.predicted_label) + ' <span class="muted">(' + esc(r.final_verdict || '-') + ')</span>' +
     '</td><td>' + pct(r.confidence) + '</td><td>' + esc(r.model_version || '-') + '</td></tr>').join('') :
     '<tr><td colspan="7" class="empty">No live predictions yet. Start live monitoring; each completed flow is sent directly to the model. Stored test replay is separate.</td></tr>'
 
   $('recent').innerHTML = s.recent.length ? s.recent.map(r =>
     '<tr><td>' + esc(r.pred_id) + '</td><td>' + esc(r.flow_id) + '</td><td>' + badge(r.predicted_label) +
-    '</td><td class="muted">' + esc(r.final_verdict || '-') + '</td><td>' + pct(r.confidence) + '</td><td>' + num(r.rf_prob_attack, 2) +
+    '</td><td>' + badge(r.predicted_class || '-') + '</td><td>' + pct(r.confidence) + '</td><td>' + num(r.rf_prob_attack, 2) +
     '</td><td>' + num(r.xgb_prob_attack, 2) + '</td><td>' + num(r.recon_error) + '</td><td>' + esc(r.true_label || '-') +
     '</td><td>' + esc(r.model_version || '-') + '</td><td>' + (r.severity ? sev(r.severity) + ' <span class="muted">' + esc(r.status) + '</span>' : '<span class="muted">-</span>') + '</td></tr>').join('')
     : '<tr><td colspan="11" class="empty">No predictions yet. Live predictions appear after CICFlowMeter sends completed flows.</td></tr>';

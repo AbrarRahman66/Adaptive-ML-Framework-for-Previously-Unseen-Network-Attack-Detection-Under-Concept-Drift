@@ -91,7 +91,7 @@ def active_exp(c):
             pass
     if _exp_cache["v"]:
         return _exp_cache["v"]
-    e = c.execute(text("SELECT MAX(exp_id) FROM experiments WHERE model LIKE 'Hybrid%'")).scalar()
+    e = c.execute(text("SELECT MAX(exp_id) FROM experiments WHERE model LIKE '%RF+XGB+AE%'")).scalar()
     if e is None:
         e = c.execute(text("SELECT MAX(exp_id) FROM experiments")).scalar()
     return e
@@ -100,20 +100,22 @@ def active_exp(c):
 def snapshot():
     with engine.connect() as c:
         exp = active_exp(c)
-        mix = {r["predicted_label"]: int(r["n"]) for r in rows(
-            c, "SELECT predicted_label, COUNT(*) AS n FROM predictions WHERE exp_id=:e GROUP BY predicted_label", e=exp)}
+        mix = {r["bucket"]: int(r["n"]) for r in rows(
+            c, "SELECT CASE final_verdict WHEN 'normal' THEN 'benign' WHEN 'known_attack' THEN 'attack' "
+               "ELSE 'unseen_anomaly' END AS bucket, COUNT(*) AS n FROM predictions "
+               "WHERE exp_id=:e GROUP BY bucket", e=exp)}
         open_alerts = c.execute(text(
             "SELECT COUNT(*) FROM alerts a JOIN predictions p ON p.pred_id=a.pred_id "
             "WHERE p.exp_id=:e AND a.status='new'"), {"e": exp}).scalar()
         drift_total = c.execute(text("SELECT COUNT(*) FROM drift_events WHERE exp_id=:e"), {"e": exp}).scalar()
-        recent = rows(c, """SELECT p.pred_id, p.flow_id, p.predicted_label, p.final_verdict, p.confidence,
+        recent = rows(c, """SELECT p.pred_id, p.flow_id, p.predicted_label, p.predicted_class, p.class_probabilities, p.final_verdict, p.confidence,
                 p.rf_prob_attack, p.xgb_prob_attack, p.recon_error, p.anomaly_flag,
                 f.label AS true_label, f.ts AS flow_time, a.severity, a.status
             FROM predictions p
             LEFT JOIN flows f ON f.flow_id = p.flow_id
             LEFT JOIN alerts a ON a.pred_id = p.pred_id
             WHERE p.exp_id=:e ORDER BY p.pred_id DESC LIMIT 30""", e=exp)
-        alerts = rows(c, """SELECT a.alert_id, a.severity, a.status, p.predicted_label, p.confidence,
+        alerts = rows(c, """SELECT a.alert_id, a.severity, a.status, p.predicted_label, p.predicted_class, p.class_probabilities, p.final_verdict, p.confidence,
                 f.label AS true_label
             FROM alerts a
             JOIN predictions p ON p.pred_id = a.pred_id
@@ -364,7 +366,7 @@ DATA_TRAIN = os.path.join(TRAIN_DIR, "datasets")
 if not os.path.isdir(DATA_TRAIN):
     DATA_TRAIN = os.path.abspath(os.path.join(HERE, ".."))
 DATA_TEST = os.path.join(TRAIN_DIR, "ids2018")
-EXCLUDABLE = ["DoS/DDoS", "PortScan", "Brute Force", "Web Attack", "Botnet"]
+EXCLUDABLE = ["DoS/DDoS", "PortScan", "Brute Force", "Web Attack", "Botnet", "Infiltration", "Heartbleed"]
 job = {"running": False, "run_id": "", "done": False, "error": ""}
 
 
@@ -635,6 +637,11 @@ def read_json(p, default=None):
 
 
 def bundle_ok(d):
+    meta = read_json(os.path.join(d, "metadata.json"), {}) or read_json(os.path.join(d, "configuration", "model_metadata.json"), {}) or {}
+    if meta.get("task") == "multiclass_open_set":
+        required = ["rf_pipeline.joblib", "xgb_model.json", "xgb_label_encoder.joblib",
+                    "autoencoder.keras", "autoencoder_preprocessing.joblib", "metadata.json"]
+        return all(os.path.isfile(os.path.join(d, name)) for name in required)
     return all(os.path.isfile(os.path.join(d, *r)) for r in REQUIRED)
 
 
@@ -643,20 +650,24 @@ def scan_bundles():
     if os.path.isdir(REGISTRY):
         cands += [os.path.join(REGISTRY, n) for n in sorted(os.listdir(REGISTRY))]
     cands.append(ORIGINAL_BUNDLE)
+    multi_root = os.path.join(ORIGINAL_BUNDLE, "model_versions")
+    if os.path.isdir(multi_root):
+        cands += [os.path.join(multi_root, n) for n in sorted(os.listdir(multi_root))]
     for d in cands:
         if not os.path.isdir(d) or not bundle_ok(d):
             continue
-        meta = read_json(os.path.join(d, "configuration", "model_metadata.json"), {})
+        meta = read_json(os.path.join(d, "configuration", "model_metadata.json"), {}) or read_json(os.path.join(d, "metadata.json"), {})
         info = read_json(os.path.join(d, "registry_info.json"), {})
         v = meta.get("model_version")
         if not v:
             continue
-        feats = read_json(os.path.join(d, "configuration", "feature_names.json"), [])
+        feats = read_json(os.path.join(d, "configuration", "feature_names.json"), None) or meta.get("features", [])
         th = read_json(os.path.join(d, "configuration", "thresholds.json"), {})
         out[v] = {"version": v, "path": d, "created": info.get("created") or meta.get("built") or "",
-                  "gate": info.get("gate", ""), "notes": info.get("notes") or meta.get("notes") or "",
+                  "gate": info.get("gate", meta.get("gate", "")), "notes": info.get("notes") or meta.get("notes") or "",
                   "trained_on": meta.get("trained_on", ""), "n_features": len(feats),
-                  "threshold": th.get(th.get("selected_threshold", ""), None),
+                  "task": meta.get("task", "binary"), "classes": meta.get("known_classes", list(meta.get("class_names", {}).values())),
+                  "threshold": th.get(th.get("selected_threshold", ""), meta.get("unknown_threshold", meta.get("rf_unknown_threshold"))),
                   "original": os.path.abspath(d) == os.path.abspath(ORIGINAL_BUNDLE)}
     return out
 
@@ -713,10 +724,21 @@ def do_switch(target, bundles, previous):
     swap.update(busy=True, target=target, error="", started=time.time(), message="Stopping the current model service...")
     sim["running"] = False
     try:
+        global sensor_process, sensor_error
+        if sensor_process is not None:
+            try:
+                sensor_process.terminate()
+                sensor_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                sensor_process.kill()
+                sensor_process.wait(timeout=5)
+            sensor_process = None
+            sensor_error = "Live capture stopped during model switch. Press Start live monitoring after activation completes."
         stop_backend()
         swap["message"] = "Starting the new model service (loading takes about a minute)..."
         start_backend(bundles[target]["path"])
         if wait_for(target):
+            os.makedirs(REGISTRY, exist_ok=True)
             with open(ACTIVE_FILE, "w", encoding="utf-8") as fh:
                 json.dump({"version": target, "previous": previous, "since": time.strftime("%Y-%m-%d %H:%M:%S")}, fh)
             swap["message"] = "Done: %s is live. Press Start stream on the monitor." % target
@@ -749,7 +771,7 @@ def models_state():
             compare = rows(c, """SELECT JSON_UNQUOTE(JSON_EXTRACT(e.params,'$.model_version')) AS version, p.exp_id,
                     f.label AS cls, COUNT(*) AS flows, ROUND(100*AVG(p.final_verdict <> 'normal'),1) AS flagged
                 FROM predictions p JOIN flows f ON f.flow_id = p.flow_id JOIN experiments e ON e.exp_id = p.exp_id
-                WHERE f.split = 'dos_day' AND f.ts >= '2018-02-15 09:39:30' AND e.model LIKE 'Hybrid%'
+                WHERE f.split = 'dos_day' AND f.ts >= '2018-02-15 09:39:30' AND e.model LIKE '%RF+XGB+AE%'
                 GROUP BY p.exp_id, version, f.label ORDER BY p.exp_id, f.label""")
     except Exception:
         compare = []
@@ -822,7 +844,23 @@ def review_counts(c):
             out["simulated"] += n
         else:
             out["analyst_" + r["label"]] += n
+    out["analyst_families"] = rows(c, "SELECT attack_family AS family, COUNT(*) AS n FROM review_labels "
+                                    "WHERE source='analyst' AND label='attack' AND attack_family IS NOT NULL "
+                                    "GROUP BY attack_family ORDER BY n DESC")
     return out
+
+
+def _family_key(value):
+    raw = str(value or "").strip().lower()
+    compact = re.sub(r"[^a-z0-9]+", "", raw)
+    if compact in {"dos", "ddos", "dosddos"}: return "dosddos"
+    if compact in {"normal", "benign"}: return "normal"
+    if compact in {"portscan"}: return "portscan"
+    if compact in {"bruteforce", "sshpatator", "ftpPatator".lower()}: return "bruteforce"
+    if compact in {"webattack", "xss", "sqlinjection"}: return "webattack"
+    if compact in {"bot", "botnet"}: return "botnet"
+    if compact in {"infiltration"}: return "infiltration"
+    return compact
 
 
 _snapshot_base = snapshot
@@ -837,7 +875,7 @@ def snapshot():
             live_total = c.execute(text("SELECT COUNT(*) FROM predictions p JOIN flows f ON f.flow_id=p.flow_id "
                                         "WHERE p.exp_id=:e AND f.dataset_id IS NULL AND f.label IS NULL"), {"e": exp}).scalar() or 0
             s["live"] = {"total": int(live_total), "recent": rows(c,
-                "SELECT p.pred_id, p.flow_id, p.predicted_label, p.final_verdict, p.confidence, p.model_version, f.ts "
+                "SELECT p.pred_id, p.flow_id, p.predicted_label, p.predicted_class, p.class_probabilities, p.final_verdict, p.confidence, p.model_version, f.ts "
                 "FROM predictions p JOIN flows f ON f.flow_id=p.flow_id "
                 "WHERE p.exp_id=:e AND f.dataset_id IS NULL AND f.label IS NULL "
                 "ORDER BY p.pred_id DESC LIMIT 20", e=exp)}
@@ -887,17 +925,18 @@ def review_summary():
 
 
 @app.get("/api/review/queue")
-def review_queue(limit: int = 30, unknown_only: bool = True):
+def review_queue(limit: int = 30, offset: int = 0, unknown_only: bool = True):
     limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
     with engine.connect() as c:
         exp = active_exp(c)
-        return rows(c, """SELECT a.alert_id, p.flow_id, f.ts AS flow_time, p.predicted_label, p.final_verdict, p.confidence,
+        return rows(c, """SELECT a.alert_id, p.flow_id, f.ts AS flow_time, p.predicted_label, p.predicted_class, p.class_probabilities, p.final_verdict, p.confidence,
                 p.recon_error, a.severity, f.label AS dataset_label, f.features, f.flow_context
             FROM alerts a JOIN predictions p ON p.pred_id = a.pred_id JOIN flows f ON f.flow_id = p.flow_id
             LEFT JOIN review_labels r ON r.flow_id = f.flow_id
             WHERE p.exp_id=:e AND a.status='new' AND r.flow_id IS NULL
               AND (:unknown_only=0 OR p.final_verdict='possible_unseen_attack')
-            ORDER BY a.alert_id DESC LIMIT :l""", e=exp, l=limit, unknown_only=int(unknown_only))
+            ORDER BY a.alert_id DESC LIMIT :l OFFSET :o""", e=exp, l=limit, o=offset, unknown_only=int(unknown_only))
 
 
 @app.post("/api/review")
@@ -945,7 +984,8 @@ def review_simulate(n: int = 500, window: float = 0.3):
         exp = active_exp(c)
         cand = rows(c, """SELECT f.flow_id, f.label, p.pred_id
             FROM predictions p JOIN flows f ON f.flow_id = p.flow_id
-            WHERE p.exp_id=:e AND f.label IS NOT NULL
+            JOIN alerts a ON a.pred_id=p.pred_id
+            WHERE p.exp_id=:e AND f.label IS NOT NULL AND p.final_verdict <> 'normal'
               AND NOT EXISTS (SELECT 1 FROM review_labels r WHERE r.flow_id = f.flow_id)
             ORDER BY f.ts, f.flow_id""", e=exp)
         atk_pos = [i for i, r in enumerate(cand) if r["label"] != "Normal"]
@@ -962,7 +1002,8 @@ def review_simulate(n: int = 500, window: float = 0.3):
         if recs:
             c.execute(text("INSERT INTO review_labels (flow_id, label, source, pred_id) VALUES (:f, :l, 'simulated', :p) "
                            "ON DUPLICATE KEY UPDATE label=VALUES(label), source=VALUES(source), pred_id=VALUES(pred_id)"), recs)
-    return {"added_attack": len(pa), "added_normal": len(pn), "pool_attack": len(atk), "pool_normal": len(nor)}
+    return {"added_attack": len(pa), "added_normal": len(pn), "pool_attack": len(atk), "pool_normal": len(nor),
+            "source": "simulated", "note": "Uses dataset ground-truth labels for replay alerts; never used for candidate training."}
 
 
 @app.post("/api/review/clear")
@@ -989,32 +1030,41 @@ def run_cand_job(cmd, run_dir):
 def review_build(cfg: dict):
     if job["running"] or swap["busy"]:
         raise HTTPException(409, "Another operation is running")
-    train = cfg.get("train")
-    if train not in scan(DATA_TRAIN):
-        raise HTTPException(400, "Choose the IDS2025 file (used to rebuild the old-traffic validation data)")
+    health = model_health() or {}
+    version_now = health.get("model_version")
+    bundles = scan_bundles()
+    active = bundles.get(version_now)
+    if not active or active.get("task") != "multiclass_open_set":
+        raise HTTPException(400, "Activate a multiclass_open_set model with replay and validation files before building a class-adaptation candidate.")
     try:
-        tol_fa, tol_recall = float(cfg.get("tol_fa", 1)), float(cfg.get("tol_recall", 1))
-        min_gain, tol_net = float(cfg.get("min_gain", 5)), float(cfg.get("tol_net_fa", 1))
+        tol_fa = float(cfg.get("max_normal_fpr_rise", 1)) / 100.0
+        tol_recall = float(cfg.get("max_old_f1_drop", 2)) / 100.0
+        min_gain = float(cfg.get("min_new_recall", 80)) / 100.0
+        min_per_class = int(cfg.get("min_per_class", REVIEW_MIN_PER_CLASS))
     except Exception:
         raise HTTPException(400, "Numbers expected")
-    if not all(0 <= v <= 100 for v in (tol_fa, tol_recall, min_gain, tol_net)):
+    if min_per_class < 10 or min_per_class > 10000 or not all(0 <= v <= 1 for v in (tol_fa, tol_recall, min_gain)):
         raise HTTPException(400, "Value out of range")
     with engine.connect() as c:
         rc_ = review_counts(c)
-    if rc_["analyst_attack"] < REVIEW_MIN_PER_CLASS or rc_["analyst_normal"] < REVIEW_MIN_PER_CLASS:
-        raise HTTPException(400, "Need at least %d analyst-confirmed attack and %d analyst-confirmed normal flows (have %d and %d). Simulated labels are excluded."
-                            % (REVIEW_MIN_PER_CLASS, REVIEW_MIN_PER_CLASS, rc_["analyst_attack"], rc_["analyst_normal"]))
-    if not os.path.isfile(os.path.join(TRAIN_DIR, "models_noDoS", "features.json")):
-        raise HTTPException(400, "Baseline package models_noDoS not found. Run the baseline experiment first.")
+    families = {str(r["family"]): int(r["n"]) for r in rc_.get("analyst_families", [])}
+    base_family_keys = {_family_key(name) for name in active.get("classes", [])}
+    generic = {"", "attack", "threat", "unknown", "unknownsuspicious", "suspicious"}
+    new_families = {name: count for name, count in families.items()
+                    if _family_key(name) not in base_family_keys and _family_key(name) not in generic}
+    ready = {name: count for name, count in new_families.items() if count >= min_per_class}
+    if rc_["analyst_normal"] < min_per_class or not ready:
+        raise HTTPException(400, "Need at least %d analyst-confirmed Normal flows and %d analyst-confirmed flows for one new attack family. Current Normal=%d; family counts=%s. Simulated labels are excluded."
+                            % (min_per_class, min_per_class, rc_["analyst_normal"], families))
     sim["running"] = False
     run_id = "cand_" + time.strftime("%Y%m%d_%H%M%S")
     run_dir = os.path.join(RUNS_DIR, run_id)
     os.makedirs(run_dir)
-    version = "v_rev_" + time.strftime("%m%d_%H%M%S")
-    cmd = [sys.executable, "-u", os.path.join(TRAIN_DIR, "build_candidate.py"), "--ids2025", os.path.join(DATA_TRAIN, train),
-           "--pkg", "models_noDoS", "--db", DB_URL, "--registry", REGISTRY, "--live", ORIGINAL_BUNDLE, "--version", version,
-           "--tol-fa", str(tol_fa), "--tol-recall", str(tol_recall), "--tol-net-fa", str(tol_net), "--min-gain", str(min_gain),
-           "--min-per-class", str(REVIEW_MIN_PER_CLASS)]
+    version = "multi_rev_" + time.strftime("%y%m%d_%H%M%S")
+    cmd = [sys.executable, "-u", os.path.join(TRAIN_DIR, "adapt_multiclass.py"), "--bundle", active["path"],
+           "--db", DB_URL, "--registry", REGISTRY, "--version", version,
+           "--max-old-f1-drop", str(tol_recall), "--max-normal-fpr-rise", str(tol_fa),
+           "--min-new-recall", str(min_gain), "--min-per-class", str(min_per_class)]
     job.update(running=True, run_id=run_id, done=False, error="", exp_id=None)
     threading.Thread(target=run_cand_job, args=(cmd, run_dir), daemon=True).start()
     return {"run_id": run_id, "version": version}
@@ -1027,7 +1077,7 @@ def models_compare():
                 f.label AS cls, COUNT(*) AS flows, ROUND(100*AVG(p.final_verdict <> 'normal'),1) AS flagged
             FROM predictions p JOIN flows f ON f.flow_id = p.flow_id JOIN experiments e ON e.exp_id = p.exp_id
             LEFT JOIN review_labels r ON r.flow_id = f.flow_id
-            WHERE f.split = 'dos_day' AND f.ts >= '2018-02-15 09:39:30' AND e.model LIKE 'Hybrid%' AND r.flow_id IS NULL
+            WHERE f.split = 'dos_day' AND f.ts >= '2018-02-15 09:39:30' AND e.model LIKE '%RF+XGB+AE%' AND r.flow_id IS NULL
             GROUP BY p.exp_id, version, f.label ORDER BY p.exp_id, f.label""")
 
 

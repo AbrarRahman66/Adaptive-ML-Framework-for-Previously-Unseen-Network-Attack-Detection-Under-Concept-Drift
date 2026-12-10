@@ -38,7 +38,7 @@ td{padding:7px 8px;border-bottom:1px solid #f1f4f8;white-space:nowrap}
 pre{background:#f1f5f9;color:#334155;padding:12px;border-radius:8px;max-height:320px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:10px 0 0}
 </style></head>
 <body>
-<header><h1>Review &amp; Adapt</h1><div class="sp"></div><a href="/">Live monitor</a><a href="/models">Models</a><a href="/review">Review</a><a href="/models">Models</a><a href="/experiments">Experiments</a><a href="/results">Results</a><a href="/database">Database</a></header>
+<header><h1>Review &amp; Adapt</h1><div class="sp"></div><a href="/">Live monitor</a><a href="/models">Models</a><a href="/experiments">Experiments</a><a href="/results">Results</a><a href="/database">Database</a></header>
 <main>
   <section class="kpis">
     <div class="kpi"><span>Confirmed attacks</span><b id="k-a" style="color:#e11d48">0</b></div>
@@ -46,18 +46,21 @@ pre{background:#f1f5f9;color:#334155;padding:12px;border-radius:8px;max-height:3
     <div class="kpi"><span>Of which simulated</span><b id="k-s">0</b></div>
     <div class="kpi"><span>Drift events</span><b id="k-d" style="color:#d97706">0</b></div>
     <div class="kpi"><span>Live model</span><b id="k-m" style="font-size:15px">-</b></div>
+    <div class="kpi"><span>Analyst attack families</span><b id="k-f" style="font-size:14px">None yet</b></div>
   </section>
 
   <section class="card">
     <h2>1. Unknown flow review queue</h2>
-    <p class="muted">Flagged flows that nobody has reviewed yet. Confirm what each one really is. The dataset label is shown only because this is a replay demo; a real analyst would not have it.</p>
-    <label><input type="checkbox" id="allflagged" onchange="loadQueue()"> Show all flagged flows, including attack alerts</label>
-    <div class="scroll"><table><thead><tr><th>Alert</th><th>Flow</th><th>Flow time</th><th>Model verdict</th><th>Confidence</th><th>Error</th><th>Severity</th><th>Dataset label (demo)</th><th>Flow context</th><th>Saved model features</th><th>Your decision</th></tr></thead><tbody id="queue"></tbody></table></div>
+    <p class="muted">Unreviewed alerts are paged 30 at a time. Default shows unknown/suspicious alerts; select the checkbox to include named attack alerts too. Dataset labels appear only on replay data for demonstration, not on live traffic.</p>
+    <label><input type="checkbox" id="allflagged" onchange="loadQueue(true)"> Show all flagged flows, including named attack alerts</label>
+    <button onclick="loadQueue(true)">Refresh queue</button> <span id="qinfo" class="muted"></span>
+    <div class="scroll"><table><thead><tr><th>Alert</th><th>Flow</th><th>Flow time</th><th>Verdict</th><th>Top class</th><th>Confidence</th><th>Error</th><th>Severity</th><th>Dataset label (demo)</th><th>Flow context</th><th>Saved model features</th><th>Your decision</th></tr></thead><tbody id="queue"></tbody></table></div>
+    <button id="more" onclick="loadQueue(false)" style="display:none;margin-top:10px">Load more alerts</button>
   </section>
 
   <section class="card">
     <h2>2. Simulated analyst</h2>
-    <p class="muted">No analyst available? This labels a random, balanced sample from the earliest part of the attack timeline scored so far, using the dataset's true labels. These labels are marked <b>simulated</b> everywhere. Stream the replay on the monitor first.</p>
+    <p class="muted">Demo only: this selects already flagged replay flows and uses their dataset ground-truth labels to imitate an analyst decision. It does not analyze traffic or verify a real alert. Labels are marked <b>simulated</b> and are excluded from adaptation training. Use Confirm attack/normal above for genuine analyst-reviewed flows.</p>
     <label>Flows to review</label>
     <select id="simn"><option>100</option><option>250</option><option selected>500</option><option>1000</option></select>
     <button class="go" onclick="simulate()">Simulate analyst review</button>
@@ -66,15 +69,15 @@ pre{background:#f1f5f9;color:#334155;padding:12px;border-radius:8px;max-height:3
   </section>
 
   <section class="card">
-    <h2>3. Build a candidate model <span class="pill" id="pill">Idle</span></h2>
-    <p class="muted">Retrains the binary attack-versus-normal classifiers on analyst-reviewed flows plus replay of old data, then the promotion gate decides. Attack-family notes are kept for later analysis; this binary model does not learn family names. The result appears on the Models page, where an accepted candidate can be activated. Needs at least 50 analyst-confirmed attacks and 50 analyst-confirmed normal flows; simulated labels are excluded. The first build takes several minutes. It stops the replay stream, and uses a lot of memory.</p>
-    <label>IDS2025 file (used to rebuild the old-traffic validation data)</label><select id="train"></select>
+    <h2>3. Build a class-aware candidate <span class="pill" id="pill">Idle</span></h2>
+    <p class="muted">Trains a new RF + XGBoost classifier using analyst-confirmed attack-family labels plus a balanced replay of the active model's old training rows. The autoencoder stays fixed. A candidate is accepted only if old-class macro-F1 and normal false-alarm limits pass and every new family reaches the recall target. The model is trained on this PC using replay data saved in the model bundle; Colab is not needed for this update. It is saved as a candidate, never switched on automatically. Simulated labels are excluded.</p>
+    <p class="muted">You need at least 50 analyst-confirmed Normal flows and 50 for each new family. For attack reviews, enter a specific family (for example DoS/DDoS or a genuinely new family). An attack with no verified family is kept for review history but is not used to teach a family class.</p>
     <label>Promotion gate limits (percentage points)</label>
     <div class="row4">
-      <div><span class="muted">Max rise in old false alarms</span><input id="g1" type="number" step="0.5" min="0" value="1"></div>
-      <div><span class="muted">Max drop in old-attack recall</span><input id="g2" type="number" step="0.5" min="0" value="1"></div>
-      <div><span class="muted">Max rise in reviewed-normal false alarms</span><input id="g4" type="number" step="0.5" min="0" value="1"></div>
-      <div><span class="muted">Min gain on reviewed attacks</span><input id="g3" type="number" step="1" min="0" value="5"></div>
+      <div><span class="muted">Max old macro-F1 drop (percentage points)</span><input id="g2" type="number" step="0.5" min="0" value="2"></div>
+      <div><span class="muted">Max normal false-alarm rise (points)</span><input id="g1" type="number" step="0.5" min="0" value="1"></div>
+      <div><span class="muted">Minimum recall for each new family (%)</span><input id="g3" type="number" step="1" min="0" max="100" value="80"></div>
+      <div><span class="muted">Minimum reviewed flows per family</span><input id="minclass" type="number" step="10" min="10" value="50"></div>
     </div>
     <button class="go" id="goc" onclick="build()">Build candidate</button>
     <a id="open" href="/models" style="display:none;margin-left:12px">Open Models page &rarr;</a>
@@ -86,24 +89,33 @@ pre{background:#f1f5f9;color:#334155;padding:12px;border-radius:8px;max-height:3
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let timer = null;
-function badge(l) { const c = l === 'attack' ? 'b-bad' : l === 'unseen_anomaly' ? 'b-odd' : 'b-ok'; return '<span class="badge ' + c + '">' + esc(l === 'unseen_anomaly' ? 'unseen anomaly' : l) + '</span>'; }
+let queueOffset = 0;
+const PAGE_SIZE = 30;
+function badge(l) { const s = String(l || ''); const c = /unknown|unseen|suspicious/i.test(s) ? 'b-odd' : /normal|benign/i.test(s) ? 'b-ok' : 'b-bad'; return '<span class="badge ' + c + '">' + esc(s || '-') + '</span>'; }
 async function jget(u) { const r = await fetch(u); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }
 async function loadSummary() {
   const s = await jget('/api/review/summary');
   $('k-a').textContent = s.attack; $('k-n').textContent = s.normal;
   $('k-s').textContent = s.total ? s.simulated + ' (' + Math.round(100 * s.simulated / s.total) + '%)' : '0';
   $('k-d').textContent = s.drift_total || 0; $('k-m').textContent = s.model || '-';
+  const fam = s.analyst_families || [];
+  $('k-f').textContent = fam.length ? fam.map(x => x.family + ' (' + x.n + ')').join(', ') : 'None yet';
 }
-async function loadQueue() {
-  const q = await jget('/api/review/queue?limit=30&unknown_only=' + (!$('allflagged').checked));
-  $('queue').innerHTML = q.length ? q.map(r =>
+async function loadQueue(reset = true) {
+  if (reset) { queueOffset = 0; $('queue').innerHTML = ''; }
+  const q = await jget('/api/review/queue?limit=' + PAGE_SIZE + '&offset=' + queueOffset + '&unknown_only=' + (!$('allflagged').checked));
+  const rows = q.map(r =>
     '<tr><td>' + esc(r.alert_id) + '</td><td>' + esc(r.flow_id) + '</td><td class="muted">' + esc(String(r.flow_time || '-').replace('T', ' ')) + '</td><td>' + badge(r.predicted_label) +
-    '</td><td>' + (r.confidence == null ? '-' : (r.confidence * 100).toFixed(1) + '%') + '</td><td>' + (r.recon_error == null ? '-' : Number(r.recon_error).toFixed(3)) + '</td><td>' + esc(r.severity || '-') +
+    '</td><td>' + badge(r.predicted_class || '-') + '</td><td>' + (r.confidence == null ? '-' : (r.confidence * 100).toFixed(1) + '%') + '</td><td>' + (r.recon_error == null ? '-' : Number(r.recon_error).toFixed(3)) + '</td><td>' + esc(r.severity || '-') +
     '</td><td class="muted">' + esc(r.dataset_label || '-') + '</td><td><details><summary>View context</summary><pre>' + esc(typeof r.flow_context === 'string' ? r.flow_context : JSON.stringify(r.flow_context || {}, null, 2)) + '</pre></details></td><td><details><summary>View features</summary><pre>' + esc(typeof r.features === 'string' ? r.features : JSON.stringify(r.features || {}, null, 2)) + '</pre></details></td><td><button class="mini atk" onclick="confirmFlow(' + Number(r.flow_id) + ',\'attack\',' + Number(r.alert_id) + ')">Confirm attack</button>' +
-    '<button class="mini nor" onclick="confirmFlow(' + Number(r.flow_id) + ',\'normal\',' + Number(r.alert_id) + ')">Confirm normal</button></td></tr>').join('')
-    : '<tr><td colspan="11" class="muted">Nothing waiting. Live unknown/anomalous flows and unreviewed flagged replay flows appear here.</td></tr>';
+    '<button class="mini nor" onclick="confirmFlow(' + Number(r.flow_id) + ',\'normal\',' + Number(r.alert_id) + ')">Confirm normal</button></td></tr>');
+  if (rows.length) $('queue').insertAdjacentHTML('beforeend', rows.join(''));
+  else if (reset) $('queue').innerHTML = '<tr><td colspan="12" class="muted">Nothing waiting in this filter. Start monitoring or replay flows, or switch to all flagged alerts.</td></tr>';
+  queueOffset += q.length;
+  $('qinfo').textContent = q.length ? 'Showing ' + queueOffset + ' loaded alert(s).' : (queueOffset ? 'End of queue.' : '');
+  $('more').style.display = q.length === PAGE_SIZE ? 'inline-block' : 'none';
 }
-async function refresh() { try { await loadSummary(); await loadQueue(); } catch (e) { $('simmsg').textContent = 'Could not load: ' + e.message; } }
+async function refresh() { try { await loadSummary(); await loadQueue(true); } catch (e) { $('simmsg').textContent = 'Could not load: ' + e.message; } }
 async function confirmFlow(fid, label, aid) {
   const attack_family = label === 'attack' ? (prompt('Attack family, if known (for example DDoS):') || '') : '';
   const notes = prompt('Analyst notes (optional):') || '';
@@ -114,12 +126,13 @@ async function confirmFlow(fid, label, aid) {
 async function simulate() {
   const r = await fetch('/api/review/simulate?n=' + $('simn').value, { method: 'POST' });
   const j = await r.json();
-  $('simmsg').textContent = r.ok ? 'Added ' + j.added_attack + ' attack and ' + j.added_normal + ' normal flows (simulated), sampled from ' + j.pool_attack + ' attack and ' + j.pool_normal + ' normal flows in the early window.' : (j.detail || 'Failed');
+  $('simmsg').textContent = r.ok ? 'Demo labels added: ' + j.added_attack + ' attack and ' + j.added_normal + ' normal from flagged replay flows. Simulated rows are excluded from adaptation training.' : (j.detail || 'Failed');
   refresh();
 }
 async function clearAll() { if (!confirm('Delete only simulated review labels? Analyst-confirmed flow reviews will be kept.')) return; await fetch('/api/review/clear', { method: 'POST' }); refresh(); }
 async function build() {
-  const body = { train: $('train').value, tol_fa: Number($('g1').value), tol_recall: Number($('g2').value), min_gain: Number($('g3').value), tol_net_fa: Number($('g4').value) };
+  const body = { max_normal_fpr_rise: Number($('g1').value), max_old_f1_drop: Number($('g2').value),
+    min_new_recall: Number($('g3').value), min_per_class: Number($('minclass').value) };
   const r = await fetch('/api/review/build', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (!r.ok) { const e = await r.json(); alert(e.detail || 'Could not start'); return; }
   pollJob();
@@ -137,9 +150,7 @@ async function pollJob() {
   clearTimeout(timer); if (s.running) timer = setTimeout(pollJob, 2000);
 }
 (async function init() {
-  const d = await jget('/api/exp/datasets');
-  $('train').innerHTML = d.train.map(x => '<option>' + esc(x) + '</option>').join('') || '<option value="">(put the IDS2025 file in training\\datasets)</option>';
-  refresh(); setInterval(refresh, 3000); pollJob();
+  refresh(); setInterval(loadSummary, 5000); pollJob();
 })();
 </script>
 </body></html>
